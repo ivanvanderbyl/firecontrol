@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test ./...
+
+  # Builds every release artifact without publishing anything, so a change that
+  # breaks the .deb packages or the Homebrew cask fails the pull request.
+  release-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean --skip=publish
+        env:
+          HOMEBREW_TAP_GITHUB_TOKEN: unused
+      - name: List the packages
+        run: |
+          ls dist/*.deb dist/*.tar.gz dist/homebrew/Casks/*.rb
+          for deb in dist/*.deb; do dpkg-deb --info "$deb" | grep -E 'Package|Version|Architecture'; done
