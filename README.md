@@ -30,6 +30,9 @@ firecontrol start-homekit-accessory --homekit-pin 31415926 --data-dir /var/lib/f
 - `--homekit-pin` is the 8-digit code you enter in the Home app (Add Accessory, More options, then Fireplace). It can also come from `FIRECONTROL_HOMEKIT_PIN`. Pick your own: the default, `00102003`, is public, so anyone on your network could pair first, and the command warns when it is used.
 - `--data-dir` stores the accessory's HomeKit identity and pairings. Keep it between restarts, or the Home app loses the accessory and it must be removed and added again.
 - The command keeps searching until the fireplace answers, so it can start before the network is up.
+- If the fireplace stops answering, for example after a power cut, the Home app shows No Response once its last status is more than 75 seconds old, instead of a stale state. The command searches for the fireplace again in case it came back on a new IP address.
+- If the machine running the command shuts down cleanly, it withdraws the accessory from the network and the Home app shows No Response. If it loses power, the Home app shows No Response once it can no longer reach the accessory. In both cases the Home app can't tell whether the fireplace or this machine is down.
+- To see every request the Home app sends, run `firecontrol --debug start-homekit-accessory`.
 
 To run it as a service, copy the binary to `/usr/local/bin/firecontrol`, then:
 

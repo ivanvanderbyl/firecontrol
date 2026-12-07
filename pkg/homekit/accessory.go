@@ -6,10 +6,12 @@ import (
 	syslog "log"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +31,15 @@ type (
 		fireplace *firecontrol.Fireplace
 		accessory *accessory.Thermostat
 		queue     chan Envelope
+
+		// rediscover searches for the fireplace again when it stops answering,
+		// in case it came back from a power cut with a new IP address.
+		rediscover bool
+		// lastRefresh is when the fireplace last answered, in Unix nanoseconds.
+		// HTTP handlers read it, so it is atomic.
+		lastRefresh atomic.Int64
+		// offline is only used by Run, to log when the fireplace stops and starts answering.
+		offline bool
 	}
 
 	Instruction interface {
@@ -55,6 +66,10 @@ func (i SetPowerInstruction) isInstruction()       {}
 const (
 	refreshInterval = 30 * time.Second
 	searchInterval  = 10 * time.Second
+	// staleAfter is how long the last status stays valid. After two missed
+	// refreshes, HomeKit reads fail and the Home app shows No Response
+	// instead of the last known state.
+	staleAfter = 2*refreshInterval + 15*time.Second
 )
 
 // Flags returns the flags of the start-homekit-accessory command.
@@ -149,10 +164,11 @@ func AccessoryAction(c *cli.Context) error {
 		return err
 	}
 
-	ctx = slogctx.Append(ctx, "ip", fireplace.Addr.IP.String(), "serial", fireplace.Serial)
+	ctx = slogctx.Append(ctx, "serial", fireplace.Serial) // not the IP, which can change after a power cut
 	controller := &FireplaceController{
-		fireplace: fireplace,
-		queue:     make(chan Envelope),
+		fireplace:  fireplace,
+		queue:      make(chan Envelope),
+		rediscover: c.String("ip") == "",
 	}
 	controller.createAccessory(ctx)
 
@@ -316,15 +332,66 @@ func (fc *FireplaceController) execute(ctx context.Context, instruction Instruct
 }
 
 func (fc *FireplaceController) refresh(ctx context.Context) {
-	if err := fc.refreshStatus(); err != nil {
-		slog.ErrorContext(ctx, "Failed to refresh fireplace", "error", err)
+	err := fc.refreshStatus()
+	if err != nil && fc.rediscover && fc.findNewAddress(ctx) {
+		err = fc.refreshStatus()
+	}
+	if err != nil {
+		if !fc.offline {
+			fc.offline = true
+			slog.WarnContext(ctx, "Fireplace stopped answering; HomeKit shows No Response once its last status is stale",
+				"ip", fc.fireplace.Addr.IP.String(), "error", err.Error(), "stale-after", staleAfter)
+		} else {
+			slog.DebugContext(ctx, "Fireplace still not answering", "error", err)
+		}
 		return
 	}
+	if fc.offline {
+		fc.offline = false
+		slog.InfoContext(ctx, "Fireplace is answering again")
+	}
 	slog.InfoContext(ctx, "Refreshed fireplace",
+		"ip", fc.fireplace.Addr.IP.String(),
 		"room-temperature", fc.fireplace.Status.CurrentTemperature,
 		"target-temperature", fc.fireplace.Status.TargetTempertaure,
 		"status", fireplaceStatusString(fc.fireplace.Status),
 	)
+}
+
+// findNewAddress searches for the fireplace by serial number and reports
+// whether it now has a different address, such as after a power cut.
+func (fc *FireplaceController) findNewAddress(ctx context.Context) bool {
+	found, err := firecontrol.SearchForFireplaces()
+	if err != nil {
+		slog.DebugContext(ctx, "Fireplace search failed", "error", err)
+		return false
+	}
+	for _, fp := range found {
+		if fp.Serial == fc.fireplace.Serial && !fp.Addr.IP.Equal(fc.fireplace.Addr.IP) {
+			slog.InfoContext(ctx, "Fireplace address changed", "old-ip", fc.fireplace.Addr.IP.String(), "new-ip", fp.Addr.IP.String())
+			fc.fireplace.Addr = fp.Addr
+			return true
+		}
+	}
+	return false
+}
+
+// isOnline reports whether the fireplace answered recently enough for its
+// last known state to be shown in HomeKit.
+func (fc *FireplaceController) isOnline() bool {
+	last := fc.lastRefresh.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) < staleAfter
+}
+
+// failWhenStale makes HomeKit reads of c fail while the fireplace is offline,
+// so the Home app shows No Response rather than a stale state.
+func (fc *FireplaceController) failWhenStale(c *characteristic.C) {
+	c.ValueRequestFunc = func(*http.Request) (interface{}, int) {
+		if !fc.isOnline() {
+			return nil, hap.JsonStatusServiceCommunicationFailure
+		}
+		return c.Value(), 0
+	}
 }
 
 func (fc *FireplaceController) createAccessory(ctx context.Context) {
@@ -338,6 +405,11 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 
 	// Configure display units to be in Celsius
 	acc.Thermostat.TemperatureDisplayUnits.SetValue(characteristic.TemperatureDisplayUnitsCelsius)
+
+	fc.failWhenStale(acc.Thermostat.CurrentTemperature.C)
+	fc.failWhenStale(acc.Thermostat.TargetTemperature.C)
+	fc.failWhenStale(acc.Thermostat.CurrentHeatingCoolingState.C)
+	fc.failWhenStale(acc.Thermostat.TargetHeatingCoolingState.C)
 
 	acc.Thermostat.TargetTemperature.SetStepValue(1)
 	acc.Thermostat.TargetTemperature.SetMaxValue(30)
@@ -408,6 +480,7 @@ func (fc *FireplaceController) refreshStatus() error {
 		}
 	}
 
+	fc.lastRefresh.Store(time.Now().UnixNano())
 	return nil
 }
 
