@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/brutella/hap"
+	"github.com/brutella/hap/characteristic"
 	"github.com/ivanvanderbyl/escea-fireplace/pkg/firecontrol"
 
 	"github.com/stretchr/testify/assert"
@@ -36,13 +39,15 @@ func TestReadsFailWhileFireplaceIsOffline(t *testing.T) {
 	_, status := temp.ValueRequest(nil)
 	a.Equal(hap.JsonStatusServiceCommunicationFailure, status)
 
-	fc.lastRefresh.Store(time.Now().UnixNano())
+	answered := time.Now()
+	fc.lastRefresh.Store(&answered)
 	v, status := temp.ValueRequest(nil)
 	a.Equal(0, status)
 	a.Equal(24.0, v)
 
 	// The fireplace stopped answering just over staleAfter ago.
-	fc.lastRefresh.Store(time.Now().Add(-staleAfter - time.Second).UnixNano())
+	answered = time.Now().Add(-staleAfter - time.Second)
+	fc.lastRefresh.Store(&answered)
 	_, status = temp.ValueRequest(nil)
 	a.Equal(hap.JsonStatusServiceCommunicationFailure, status)
 }
@@ -68,10 +73,10 @@ func TestOvertempDecision(t *testing.T) {
 		{"held, room at target stays off", status(false, 25, 25), true, 10 * time.Minute, time.Hour, overtempNone},
 		{"held, room below target relights", status(false, 24, 25), true, overtempMinOff, time.Hour, overtempPowerOn},
 		{"held, room below target too soon", status(false, 24, 25), true, overtempMinOff - time.Second, time.Hour, overtempNone},
-		{"heat, just under the run limit", status(true, 24, 25), true, notHeld, maxRunTime - time.Second, overtempNone},
-		{"heat, run limit switches off", status(true, 24, 25), true, notHeld, maxRunTime, overtempTimeUp},
+		{"held, room below target relights with just enough of the run left", status(false, 24, 25), true, overtempMinOff, maxRunTime - overtempMinRun, overtempPowerOn},
+		{"held, room below target is not relit near the run limit", status(false, 24, 25), true, overtempMinOff, maxRunTime - overtempMinRun + time.Second, overtempNone},
+		{"auto, just under the run limit", status(true, 26, 25), false, notHeld, maxRunTime - time.Second, overtempNone},
 		{"auto, run limit switches off", status(true, 26, 25), false, notHeld, maxRunTime, overtempTimeUp},
-		{"held at the run limit is not relit", status(false, 20, 25), true, 30 * time.Minute, maxRunTime, overtempTimeUp},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, overtempDecision(tt.status, tt.enabled, tt.heldFor, tt.runFor), tt.name)
@@ -177,18 +182,20 @@ func (tc *testController) pollAfter(d time.Duration) {
 
 var t0 = time.Date(2026, 12, 7, 22, 35, 0, 0, time.UTC)
 
-func TestHeldFireIsNotRelitAfterARequestFails(t *testing.T) {
+// A fire held off by Overtemp Shut Off is only relit while nothing suggests
+// that a person turned it off or that it lost power.
+func TestHeldFireIsNotRelit(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
 		name   string
 		before func(fire *fakeFire)
-		after  func(tc *testController)
+		after  func(t *testing.T, tc *testController)
 	}{
-		{name: "status request", after: func(tc *testController) {
+		{name: "status request fails", after: func(t *testing.T, tc *testController) {
 			tc.fire.failAfter = 1
 			tc.pollAfter(refreshInterval)
 		}},
-		{name: "status request, then found at a new address", after: func(tc *testController) {
+		{name: "status request fails, then found at a new address", after: func(t *testing.T, tc *testController) {
 			tc.search = func() ([]*firecontrol.Fireplace, error) {
 				moved := firecontrol.NewFireplace(net.IPv4(192, 0, 2, 2))
 				return []*firecontrol.Fireplace{moved}, nil
@@ -196,17 +203,38 @@ func TestHeldFireIsNotRelitAfterARequestFails(t *testing.T) {
 			tc.fire.failAfter = 1
 			tc.pollAfter(refreshInterval)
 		}},
-		{name: "status request after the switch-off", before: func(fire *fakeFire) {
+		{name: "status request after the switch-off fails", before: func(fire *fakeFire) {
 			fire.failAfter = 3 // status, POWER_OFF, status
 		}},
-		{name: "set temperature", after: func(tc *testController) {
+		{name: "set temperature fails", after: func(t *testing.T, tc *testController) {
 			tc.fire.failAfter = 1
 			assert.Error(t, tc.handle(ctx, SetTemperatureInstruction{Temperature: 25}))
 		}},
-		{name: "relight", after: func(tc *testController) {
+		{name: "relight fails", after: func(t *testing.T, tc *testController) {
 			tc.fire.room = 20
 			tc.fire.failAfter = 2 // status, POWER_ON
 			tc.pollAfter(overtempMinOff)
+		}},
+		{name: "Auto chosen in the Home app, status request fails", after: func(t *testing.T, tc *testController) {
+			tc.fire.failAfter = 1
+			assert.Error(t, tc.handle(ctx, SetModeInstruction{Overtemp: false}))
+		}},
+		{name: "Auto chosen in the Home app, POWER_ON fails", after: func(t *testing.T, tc *testController) {
+			tc.fire.failAfter = 2 // status, POWER_ON
+			assert.Error(t, tc.handle(ctx, SetModeInstruction{Overtemp: false}))
+		}},
+		{name: "turned off in the Home app", after: func(t *testing.T, tc *testController) {
+			assert.NoError(t, tc.handle(ctx, PowerOffInstruction{}))
+		}},
+		{name: "turned off in the Home app, and the fire does not answer", after: func(t *testing.T, tc *testController) {
+			tc.fire.failAfter = 1
+			assert.Error(t, tc.handle(ctx, PowerOffInstruction{}))
+		}},
+		{name: "lit and turned off again from the remote", after: func(t *testing.T, tc *testController) {
+			tc.fire.room, tc.fire.on = 26, true
+			tc.pollAfter(refreshInterval)
+			tc.fire.on = false
+			tc.pollAfter(refreshInterval)
 		}},
 	}
 	for _, tt := range tests {
@@ -219,14 +247,13 @@ func TestHeldFireIsNotRelitAfterARequestFails(t *testing.T) {
 			tc.pollAfter(0)
 			assert.Equal(t, []string{"off"}, fire.commands, "Overtemp Shut Off switches the fire off")
 			if tt.after != nil {
-				tt.after(tc)
+				tt.after(t, tc)
 			}
 
-			// The fire may have lost power in between, so it must stay off.
 			fire.room = 20
 			tc.pollAfter(overtempMinOff)
 			tc.pollAfter(overtempMinOff)
-			assert.Equal(t, []string{"off"}, fire.commands)
+			assert.NotContains(t, fire.commands, "on")
 		})
 	}
 }
@@ -260,6 +287,7 @@ func TestHeatCycleDoesNotExtendTheRunLimit(t *testing.T) {
 }
 
 func TestRunLimitSwitchesOffUntilTheFireIsOff(t *testing.T) {
+	ctx := context.Background()
 	fire := &fakeFire{on: true, room: 20, target: 26, ignoreOff: true}
 	tc := start(hap.NewMemStore(), fire, t0)
 	tc.pollAfter(0)
@@ -269,41 +297,102 @@ func TestRunLimitSwitchesOffUntilTheFireIsOff(t *testing.T) {
 	tc.pollAfter(refreshInterval)
 	assert.Equal(t, []string{"off", "off"}, fire.commands, "still on, so POWER_OFF is sent again")
 
+	// Changing the mode of the lit fire does not buy it more time.
+	assert.NoError(t, tc.handle(ctx, SetModeInstruction{Overtemp: false}))
+	tc.pollAfter(refreshInterval)
+	assert.Equal(t, []string{"off", "off", "off"}, fire.commands)
+
 	fire.ignoreOff = false
 	tc.pollAfter(refreshInterval)
-	tc.pollAfter(refreshInterval)
-	assert.Equal(t, []string{"off", "off", "off"}, fire.commands)
-
-	// Lit from the remote again: a new 2 hours.
-	fire.on = true
-	tc.pollAfter(refreshInterval)
-	tc.pollAfter(maxRunTime - time.Second)
-	assert.Equal(t, []string{"off", "off", "off"}, fire.commands)
-	tc.pollAfter(time.Second)
 	assert.Equal(t, []string{"off", "off", "off", "off"}, fire.commands)
+
+	// Lit from the remote seconds later: a new 2 hours, not a switch-off at the next poll.
+	fire.on = true
+	tc.pollAfter(10 * time.Second)
+	tc.pollAfter(maxRunTime - time.Second)
+	assert.Equal(t, []string{"off", "off", "off", "off"}, fire.commands)
+	tc.pollAfter(time.Second)
+	assert.Equal(t, []string{"off", "off", "off", "off", "off"}, fire.commands)
 }
 
-func TestTurningOnFromHomeKitWhileHeldStartsANewRun(t *testing.T) {
-	fire := &fakeFire{on: true, room: 25, target: 26}
+// A fire that is still on after Overtemp Shut Off switched it off was not lit
+// by a person, so it does not get a new 2 hours.
+func TestFireThatIgnoresOvertempShutOffKeepsItsRunLimit(t *testing.T) {
+	fire := &fakeFire{on: true, room: 27, target: 26, ignoreOff: true}
 	tc := start(hap.NewMemStore(), fire, t0)
 	tc.pollAfter(0)
+	tc.pollAfter(refreshInterval)
+	assert.Equal(t, []string{"off", "off"}, fire.commands)
 
-	fire.room = 27
-	tc.pollAfter(110 * time.Minute)
-	assert.Equal(t, []string{"off"}, fire.commands, "held off at 1 h 50 min")
-
-	tc.clock = tc.clock.Add(5 * time.Minute)
-	turnedOn := tc.clock
-	assert.NoError(t, tc.handle(context.Background(), SetModeInstruction{Overtemp: true}))
-	assert.Equal(t, []string{"off", "on"}, fire.commands)
-
-	fire.room = 25
-	tc.pollAfter(10 * time.Minute)
-	assert.Equal(t, []string{"off", "on"}, fire.commands, "past 2 hours since it was first lit")
-
-	tc.clock = turnedOn.Add(maxRunTime)
+	fire.room = 20
+	tc.clock = t0.Add(maxRunTime - time.Second)
 	tc.pollAfter(0)
-	assert.Equal(t, []string{"off", "on", "off"}, fire.commands, "2 hours after it was turned on in the Home app")
+	assert.Equal(t, []string{"off", "off"}, fire.commands)
+	tc.pollAfter(time.Second)
+	assert.Equal(t, []string{"off", "off", "off"}, fire.commands, "2 hours after it was first seen on")
+}
+
+func TestTurningOnWhileHeldStartsANewRun(t *testing.T) {
+	tests := []struct {
+		name   string
+		turnOn func(t *testing.T, tc *testController)
+	}{
+		// The tile shows Heat during a hold, and HomeKit does not deliver a
+		// write of the value it already shows, so only Auto can be chosen.
+		{"Auto chosen in the Home app", func(t *testing.T, tc *testController) {
+			tc.clock = tc.clock.Add(5 * time.Minute)
+			assert.NoError(t, tc.handle(context.Background(), SetModeInstruction{Overtemp: false}))
+			assert.Equal(t, []string{"off", "on"}, tc.fire.commands)
+		}},
+		{"lit from the remote", func(t *testing.T, tc *testController) {
+			tc.fire.on = true
+			tc.pollAfter(5 * time.Minute)
+			assert.Equal(t, []string{"off"}, tc.fire.commands)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fire := &fakeFire{on: true, room: 25, target: 26}
+			tc := start(hap.NewMemStore(), fire, t0)
+			tc.pollAfter(0)
+
+			fire.room = 27
+			tc.pollAfter(110 * time.Minute)
+			assert.Equal(t, []string{"off"}, fire.commands, "held off at 1 h 50 min")
+
+			fire.room = 25
+			tt.turnOn(t, tc)
+			turnedOn, sent := tc.clock, len(fire.commands)
+
+			tc.pollAfter(10 * time.Minute)
+			assert.Len(t, fire.commands, sent, "past 2 hours since it was first lit")
+			tc.clock = turnedOn.Add(maxRunTime - time.Second)
+			tc.pollAfter(0)
+			assert.Len(t, fire.commands, sent)
+			tc.pollAfter(time.Second)
+			assert.Equal(t, "off", fire.commands[len(fire.commands)-1], "2 hours after it was turned on")
+			assert.Len(t, fire.commands, sent+1)
+		})
+	}
+}
+
+// The status from the last poll is up to 30 seconds old when a mode is chosen.
+func TestChoosingAModeUsesTheFiresCurrentState(t *testing.T) {
+	ctx := context.Background()
+
+	fire := &fakeFire{room: 20, target: 26}
+	tc := start(hap.NewMemStore(), fire, t0)
+	tc.pollAfter(0)
+	fire.on = true // lit from the remote since the poll
+	assert.NoError(t, tc.handle(ctx, SetModeInstruction{Overtemp: true}))
+	assert.Empty(t, fire.commands, "a lit fire is not sent POWER_ON")
+
+	fire = &fakeFire{on: true, room: 20, target: 26}
+	tc = start(hap.NewMemStore(), fire, t0)
+	tc.pollAfter(0)
+	fire.on = false // turned off from the remote since the poll
+	assert.NoError(t, tc.handle(ctx, SetModeInstruction{Overtemp: false}))
+	assert.Equal(t, []string{"on"}, fire.commands)
 }
 
 func TestChangingModeWhileLit(t *testing.T) {
@@ -332,16 +421,18 @@ func TestChangingModeWhileLit(t *testing.T) {
 }
 
 func TestModeIsKeptWhenTheFireDoesNotAnswer(t *testing.T) {
-	store := hap.NewMemStore()
-	fire := &fakeFire{room: 20, target: 26}
-	tc := start(store, fire, t0)
-	tc.pollAfter(0)
+	for request, failAfter := range map[string]int{"status": 1, "POWER_ON": 2} {
+		store := hap.NewMemStore()
+		fire := &fakeFire{room: 20, target: 26}
+		tc := start(store, fire, t0)
+		tc.pollAfter(0)
 
-	fire.down = true
-	assert.Error(t, tc.handle(context.Background(), SetModeInstruction{Overtemp: false}))
-	assert.True(t, tc.overtemp.Load(), "still Heat")
-	_, err := store.Get(modeStoreKey)
-	assert.Error(t, err, "no mode saved")
+		fire.failAfter = failAfter
+		assert.Error(t, tc.handle(context.Background(), SetModeInstruction{Overtemp: false}), request)
+		assert.True(t, tc.overtemp.Load(), "still Heat after an unanswered %s", request)
+		_, err := store.Get(modeStoreKey)
+		assert.Error(t, err, "no mode saved after an unanswered %s", request)
+	}
 }
 
 func TestRestartKeepsTheRunLimit(t *testing.T) {
@@ -375,4 +466,107 @@ func TestRestartDoesNotRelightAHeldFire(t *testing.T) {
 	tc.pollAfter(0)
 	tc.pollAfter(overtempMinOff)
 	assert.Equal(t, []string{"off"}, fire.commands)
+}
+
+// The clock of a machine without a battery can be behind after a power cut,
+// until it is corrected from the network.
+func TestRestartWithTheClockSetBack(t *testing.T) {
+	lit := func() (hap.Store, *fakeFire) {
+		store := hap.NewMemStore()
+		fire := &fakeFire{on: true, room: 20, target: 26}
+		start(store, fire, t0).pollAfter(0)
+		return store, fire
+	}
+
+	t.Run("the run limit counts from the restart", func(t *testing.T) {
+		store, fire := lit()
+		tc := start(store, fire, t0.Add(-5*time.Minute))
+		tc.pollAfter(0)
+		tc.pollAfter(maxRunTime - time.Second)
+		assert.Empty(t, fire.commands)
+		tc.pollAfter(time.Second)
+		assert.Equal(t, []string{"off"}, fire.commands)
+	})
+
+	t.Run("the saved start is kept for when the clock is right", func(t *testing.T) {
+		store, fire := lit()
+		start(store, fire, t0.Add(-5*time.Minute)).pollAfter(0)
+
+		tc := start(store, fire, t0.Add(30*time.Minute))
+		tc.pollAfter(0)
+		tc.pollAfter(90*time.Minute - time.Second)
+		assert.Empty(t, fire.commands)
+		tc.pollAfter(time.Second)
+		assert.Equal(t, []string{"off"}, fire.commands, "2 hours after it was lit")
+	})
+}
+
+// While the tile shows a mode, turning the fire off in the Home app reaches
+// the fire; HomeKit does not deliver Off to a tile that already shows Off.
+func TestTileShowsTheModeWhileHeldAndWhileLighting(t *testing.T) {
+	// After the relight, this fire never reports that it is on.
+	fire := &fakeFire{on: true, room: 27, target: 26, lightFor: 1000}
+	tc := start(hap.NewMemStore(), fire, t0)
+	tile := func() [2]int {
+		th := tc.accessory.Thermostat
+		return [2]int{th.TargetHeatingCoolingState.Value(), th.CurrentHeatingCoolingState.Value()}
+	}
+	heatIdle := [2]int{characteristic.TargetHeatingCoolingStateHeat, characteristic.CurrentHeatingCoolingStateOff}
+	off := [2]int{characteristic.TargetHeatingCoolingStateOff, characteristic.CurrentHeatingCoolingStateOff}
+
+	tc.pollAfter(0)
+	assert.Equal(t, heatIdle, tile(), "held off")
+
+	fire.room = 25
+	tc.pollAfter(overtempMinOff)
+	assert.Equal(t, []string{"off", "on"}, fire.commands)
+	assert.Equal(t, heatIdle, tile(), "lighting")
+	tc.pollAfter(lightingGrace - time.Second)
+	assert.Equal(t, heatIdle, tile(), "still within the time a fire takes to light")
+	tc.pollAfter(time.Second)
+	assert.Equal(t, off, tile(), "it did not light")
+}
+
+// Writes go through the characteristics, as from the Home app, to the fire.
+func TestHomeKitWritesReachTheFire(t *testing.T) {
+	store := hap.NewMemStore()
+	fire := &fakeFire{room: 20, target: 26}
+	tc := start(store, fire, t0)
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		tc.Run(ctx)
+		close(stopped)
+	}()
+	defer func() {
+		cancel()
+		<-stopped
+	}()
+
+	// Each write returns once Run has handled it.
+	req := httptest.NewRequest(http.MethodPut, "/characteristics", nil)
+	state := tc.accessory.Thermostat.TargetHeatingCoolingState
+	write := func(v int) {
+		_, status := state.SetValueRequest(v, req)
+		assert.Equal(t, 0, status)
+	}
+	savedMode := func() string {
+		mode, _ := store.Get(modeStoreKey)
+		return string(mode)
+	}
+
+	write(characteristic.TargetHeatingCoolingStateAuto)
+	assert.Equal(t, []string{"on"}, fire.commands)
+	assert.Equal(t, "auto", savedMode())
+
+	write(characteristic.TargetHeatingCoolingStateHeat)
+	assert.Equal(t, []string{"on"}, fire.commands)
+	assert.Equal(t, "heat", savedMode())
+
+	_, status := tc.accessory.Thermostat.TargetTemperature.SetValueRequest(22.0, req)
+	assert.Equal(t, 0, status)
+	assert.EqualValues(t, 22, fire.target)
+
+	write(characteristic.TargetHeatingCoolingStateOff)
+	assert.Equal(t, []string{"on", "off"}, fire.commands)
 }

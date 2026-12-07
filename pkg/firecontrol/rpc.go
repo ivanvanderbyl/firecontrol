@@ -39,8 +39,10 @@ func (f *Fireplace) rpc(command CommandCode, data []byte) (FireplaceData, error)
 	conn.SetReadDeadline(time.Now().Add(timeout))
 	conn.SetReadBuffer(readBufferSize)
 
-	// Skip replies that do not answer this command, such as a status reply that
-	// arrived after an earlier request timed out.
+	// Skip replies of another type, such as a status reply that arrives after
+	// its request timed out, while a power command waits for its
+	// acknowledgement. The protocol has no request ID, so a late reply of the
+	// same type is taken as the answer.
 	buffer := make([]byte, readBufferSize)
 	for {
 		n, _, err := conn.ReadFromUDP(buffer)

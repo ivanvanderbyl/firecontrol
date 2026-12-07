@@ -5,7 +5,8 @@ After=network-online.target
 
 [Service]
 # Set FIRECONTROL_HOMEKIT_PIN (8 digits) in this file; it is the code you enter in the Home app.
-# The service does not start without it, so it never falls back to the well-known default code.
+# The service does not start without this file or with an empty code. If the file does not set
+# FIRECONTROL_HOMEKIT_PIN at all, the well-known default code is used and a warning is logged.
 EnvironmentFile=/etc/default/firecontrol
 ExecStart=/usr/local/bin/firecontrol start-homekit-accessory --data-dir /var/lib/firecontrol
 # The HomeKit identity and pairings live here. Deleting it means re-adding the accessory in the Home app.

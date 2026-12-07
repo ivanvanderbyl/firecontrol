@@ -47,9 +47,10 @@ type (
 		// when the fireplace stops answering, in case it came back from a power
 		// cut with a new IP address. Nil with --ip, which skips searching.
 		search func() ([]*firecontrol.Fireplace, error)
-		// lastRefresh is when the fireplace last answered, in Unix nanoseconds.
-		// HTTP handlers read it, so it is atomic.
-		lastRefresh atomic.Int64
+		// lastRefresh is when the fireplace last answered; nil before it has.
+		// HTTP handlers read it, so it is atomic. It keeps the monotonic clock
+		// reading, so a change of the wall clock does not affect isOnline.
+		lastRefresh atomic.Pointer[time.Time]
 		// offline is only used by Run, to log when the fireplace stops and starts answering.
 		offline bool
 
@@ -65,12 +66,19 @@ type (
 		// fireplace does not answer ends the hold, because the fire may have
 		// lost power.
 		heldSince time.Time
+		// heldSeenOff is whether a status has shown the fire off during the
+		// current hold. A fire then seen on was lit by a person; without it, the
+		// fire may only have ignored POWER_OFF.
+		heldSeenOff bool
 		// runningSince is when the current run started: when the fire was turned
 		// on in the Home app or first seen on. The run includes the time
 		// Overtemp Shut Off holds the fire off, and ends when the fire is seen
 		// off and not held. Zero between runs. Only used by Run. Change it with
 		// setRunningSince, which persists it so a restart keeps the run limit.
 		runningSince time.Time
+		// runSeen is when this process first knew of the current run. It differs
+		// from runningSince only for a run loaded from the store; see runFor.
+		runSeen time.Time
 		// litAt is when POWER_ON was last sent; zero once the fire is seen on.
 		// The fire can report off while it lights, which does not end the run.
 		litAt time.Time
@@ -84,10 +92,8 @@ type (
 		Temperature int
 	}
 
-	// SetPowerInstruction turns the fire off, or on in the current mode.
-	SetPowerInstruction struct {
-		Power bool
-	}
+	// PowerOffInstruction turns the fire off.
+	PowerOffInstruction struct{}
 
 	// SetModeInstruction turns the fire on in Heat mode, with Overtemp Shut
 	// Off, or in Auto mode.
@@ -102,7 +108,7 @@ type (
 )
 
 func (i SetTemperatureInstruction) isInstruction() {}
-func (i SetPowerInstruction) isInstruction()       {}
+func (i PowerOffInstruction) isInstruction()       {}
 func (i SetModeInstruction) isInstruction()        {}
 
 const (
@@ -264,7 +270,10 @@ func newFireplaceController(ctx context.Context, fireplace *firecontrol.Fireplac
 	}
 	fc.overtemp.Store(overtemp)
 	if b, err := store.Get(runningSinceStoreKey); err == nil {
-		if t, err := time.Parse(time.RFC3339, string(b)); err == nil {
+		t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b)))
+		if err != nil {
+			slog.ErrorContext(ctx, "Ignoring the saved start of the run, which is unreadable; a lit fire gets a new run limit", "error", err)
+		} else {
 			fc.runningSince = t
 		}
 	}
@@ -388,10 +397,7 @@ func (fc *FireplaceController) handle(ctx context.Context, instruction Instructi
 		return err
 	case SetModeInstruction:
 		return fc.turnOn(ctx, i.Overtemp)
-	case SetPowerInstruction:
-		if i.Power {
-			return fc.turnOn(ctx, fc.overtemp.Load())
-		}
+	case PowerOffInstruction:
 		// A person chose off, so Overtemp Shut Off stops holding the fire off,
 		// whether or not the fire answers.
 		fc.release(ctx, "turned off from HomeKit")
@@ -412,19 +418,19 @@ func (fc *FireplaceController) turnOn(ctx context.Context, overtemp bool) error 
 		return err
 	}
 	now := fc.now()
+	fc.noteStatus(ctx, now)
 	if !fc.fireplace.Status.IsOn {
 		if err := fc.rpc.PowerOn(); err != nil {
 			fc.release(ctx, "fireplace not answering")
 			return err
 		}
-		// A person lit it, so it runs for the full time from now.
+		// A person lit it, so it runs for the full time from now. A fire that
+		// is already burning keeps its run limit: changing the mode never
+		// extends it.
+		fc.heldSince = time.Time{}
 		fc.litAt = now
 		fc.setRunningSince(ctx, now)
-	} else if !fc.runningSince.IsZero() && now.Sub(fc.runningSince) >= maxRunTime {
-		// It was being switched off at the run limit, and a person wants it on.
-		fc.setRunningSince(ctx, now)
 	}
-	fc.heldSince = time.Time{}
 
 	if fc.overtemp.Swap(overtemp) != overtemp {
 		slog.InfoContext(ctx, "Mode set", "mode", modeName(overtemp))
@@ -510,6 +516,9 @@ const (
 	// maxRunTime is how long the fire runs at most in Heat or Auto mode,
 	// counted from when it was turned on. Then it is switched off and stays off.
 	maxRunTime = 2 * time.Hour
+	// overtempMinRun is the least time left of the run for which the fire is
+	// still relit, so it is not lit only to be switched off at the run limit.
+	overtempMinRun = 10 * time.Minute
 	// lightingGrace is how long after POWER_ON the fire may still report off
 	// without that ending the run. Escea fires take about a minute to light.
 	lightingGrace = 2 * time.Minute
@@ -557,10 +566,63 @@ func overtempDecision(s *firecontrol.Status, enabled bool, heldFor, runFor time.
 		}
 	case !held:
 		// Off, and not by us: never light it.
-	case s.CurrentTemperature < s.TargetTempertaure && heldFor >= overtempMinOff:
+	case s.CurrentTemperature < s.TargetTempertaure && heldFor >= overtempMinOff && runFor+overtempMinRun <= maxRunTime:
 		return overtempPowerOn
 	}
 	return overtempNone
+}
+
+// noteStatus updates the hold and the run from a status the fireplace just
+// reported.
+func (fc *FireplaceController) noteStatus(ctx context.Context, now time.Time) {
+	s := fc.fireplace.Status
+	held := !fc.heldSince.IsZero()
+	switch {
+	case s.IsOn && held && fc.heldSeenOff:
+		// A person lit it from the remote during the hold; a relight by us ends
+		// the hold first. It runs for the full time from now, as when it is
+		// turned on in the Home app.
+		fc.setRunningSince(ctx, now)
+	case !s.IsOn && held:
+		fc.heldSeenOff = true
+	}
+	if s.IsOn {
+		fc.heldSince, fc.litAt = time.Time{}, time.Time{} // turned on again, by us or by hand
+		held = false
+	}
+	switch {
+	case !s.IsOn && !held && !fc.lighting(now) && !fc.runningSince.IsZero():
+		fc.setRunningSince(ctx, time.Time{}) // turned off, so the next run starts a new limit
+	case s.IsOn && fc.runningSince.IsZero():
+		fc.setRunningSince(ctx, now)
+	}
+}
+
+// lighting reports whether POWER_ON was sent so recently that the fire may
+// still report off.
+func (fc *FireplaceController) lighting(now time.Time) bool {
+	return !fc.litAt.IsZero() && now.Sub(fc.litAt) < lightingGrace
+}
+
+// runFor reports how long the current run has lasted, or a negative duration
+// between runs.
+//
+// A start loaded from the store is a wall-clock time. If the clock was behind
+// when this process started, that start is in the future until the clock is
+// corrected. Until then the run counts from when this process first saw it,
+// so the fire still runs for at most maxRunTime after a restart.
+func (fc *FireplaceController) runFor(ctx context.Context, now time.Time) time.Duration {
+	if fc.runningSince.IsZero() {
+		return -1
+	}
+	if fc.runSeen.IsZero() {
+		fc.runSeen = now
+		if fc.runningSince.After(now) {
+			slog.WarnContext(ctx, "The saved start of the run is in the future, so the clock is probably behind; counting the run limit from now until the clock is corrected",
+				"saved-start", fc.runningSince)
+		}
+	}
+	return max(now.Sub(fc.runningSince), now.Sub(fc.runSeen))
 }
 
 // checkOvertemp applies Overtemp Shut Off and the run limit after each status
@@ -568,28 +630,15 @@ func overtempDecision(s *firecontrol.Status, enabled bool, heldFor, runFor time.
 func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 	s := fc.fireplace.Status
 	now := fc.now()
-	if s.IsOn {
-		fc.heldSince = time.Time{} // turned on again, by us or by hand
-		fc.litAt = time.Time{}
-	}
-	held := !fc.heldSince.IsZero()
-	lighting := !fc.litAt.IsZero() && now.Sub(fc.litAt) < lightingGrace
-	switch {
-	case !s.IsOn && !held && !lighting && !fc.runningSince.IsZero():
-		fc.setRunningSince(ctx, time.Time{}) // turned off, so the next run starts a new limit
-	case s.IsOn && fc.runningSince.IsZero(), fc.runningSince.After(now): // After: the clock was set back since the run was saved
-		fc.setRunningSince(ctx, now)
-	}
-	heldFor, runFor := time.Duration(-1), time.Duration(-1)
-	if held {
+	fc.noteStatus(ctx, now)
+	heldFor := time.Duration(-1)
+	if !fc.heldSince.IsZero() {
 		heldFor = now.Sub(fc.heldSince)
-	}
-	if !fc.runningSince.IsZero() {
-		runFor = now.Sub(fc.runningSince)
 	}
 	log := []any{"room-temperature", s.CurrentTemperature, "target-temperature", s.TargetTempertaure}
 
-	switch overtempDecision(s, fc.overtemp.Load(), heldFor, runFor) {
+	action := overtempDecision(s, fc.overtemp.Load(), heldFor, fc.runFor(ctx, now))
+	switch action {
 	case overtempTimeUp:
 		slog.InfoContext(ctx, "Fire has run for the maximum time; switching it off", append(log, "max-run-time", maxRunTime)...)
 		if s.IsOn {
@@ -598,8 +647,6 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 				return
 			}
 		}
-		// The run only ends once a later status shows the fire off, so
-		// POWER_OFF is sent again for as long as the fire still reports on.
 		fc.heldSince = time.Time{}
 	case overtempPowerOff:
 		slog.InfoContext(ctx, "Overtemp Shut Off: room is above target; switching the fire off until it cools", log...)
@@ -607,7 +654,7 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 			slog.ErrorContext(ctx, "Overtemp Shut Off: failed to switch the fire off", "error", err)
 			return
 		}
-		fc.heldSince = now
+		fc.heldSince, fc.heldSeenOff = now, false
 	case overtempPowerOn:
 		slog.InfoContext(ctx, "Overtemp Shut Off: room is below target; relighting the fire", log...)
 		if err := fc.rpc.PowerOn(); err != nil {
@@ -623,20 +670,31 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 	if err := fc.refreshStatus(); err != nil {
 		slog.WarnContext(ctx, "Failed to refresh after switching the fire", "error", err)
 		fc.release(ctx, "fireplace not answering")
+		return
+	}
+	off := !fc.fireplace.Status.IsOn
+	switch {
+	case action == overtempTimeUp && off:
+		// The run is over, so a fire lit from its remote from now on starts a
+		// new one. While the fire still reports on, the run goes on and
+		// POWER_OFF is sent again at the next poll.
+		fc.setRunningSince(ctx, time.Time{})
+	case action == overtempPowerOff && off:
+		fc.heldSeenOff = true
 	}
 }
 
 // setRunningSince starts a run at t, or ends the run when t is zero.
 func (fc *FireplaceController) setRunningSince(ctx context.Context, t time.Time) {
-	fc.runningSince = t
-	var err error
+	fc.runningSince, fc.runSeen = t, t
 	if t.IsZero() {
-		err = fc.store.Delete(runningSinceStoreKey)
-	} else {
-		err = fc.store.Set(runningSinceStoreKey, []byte(t.UTC().Format(time.RFC3339)))
+		if err := fc.store.Delete(runningSinceStoreKey); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.ErrorContext(ctx, "Failed to delete the saved start of the run; after a restart, a lit fire may be switched off early", "error", err)
+		}
+		return
 	}
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to save when the fire was turned on", "error", err)
+	if err := fc.store.Set(runningSinceStoreKey, []byte(t.UTC().Format(time.RFC3339))); err != nil {
+		slog.ErrorContext(ctx, "Failed to save the start of the run; after a restart, the run limit would count from the restart", "error", err)
 	}
 }
 
@@ -657,7 +715,7 @@ func (fc *FireplaceController) release(ctx context.Context, reason string) {
 // last known state to be shown in HomeKit.
 func (fc *FireplaceController) isOnline() bool {
 	last := fc.lastRefresh.Load()
-	return last != 0 && time.Since(time.Unix(0, last)) < staleAfter
+	return last != nil && time.Since(*last) < staleAfter
 }
 
 // failWhenStale makes HomeKit reads of c fail while the fireplace is offline,
@@ -719,7 +777,7 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 		case characteristic.TargetHeatingCoolingStateAuto:
 			instruction, state = SetModeInstruction{Overtemp: false}, "auto"
 		case characteristic.TargetHeatingCoolingStateOff:
-			instruction, state = SetPowerInstruction{Power: false}, "off"
+			instruction, state = PowerOffInstruction{}, "off"
 		default:
 			slog.InfoContext(ctx, "Ignoring unsupported TargetHeatingCoolingState", "state", targetState)
 			return nil
@@ -745,7 +803,8 @@ func (fc *FireplaceController) refreshStatus() error {
 	if err := fc.updateAccessory(); err != nil {
 		return err
 	}
-	fc.lastRefresh.Store(time.Now().UnixNano())
+	now := time.Now()
+	fc.lastRefresh.Store(&now)
 	return nil
 }
 
@@ -755,10 +814,10 @@ func (fc *FireplaceController) updateAccessory() error {
 	th := fc.accessory.Thermostat
 	th.CurrentTemperature.SetValue(float64(fc.fireplace.Status.CurrentTemperature))
 
-	held := !fc.heldSince.IsZero()
-	if fc.fireplace.Status.IsOn || held {
-		// While Overtemp Shut Off holds the fire off, HomeKit shows Heat mode
-		// but idle, so turning it off there cancels the relight.
+	if fc.fireplace.Status.IsOn || !fc.heldSince.IsZero() || fc.lighting(fc.now()) {
+		// While Overtemp Shut Off holds the fire off, and while the fire may
+		// still be lighting, HomeKit shows the mode but idle, so turning it off
+		// there reaches the fire and cancels the relight.
 		th.TargetTemperature.SetValue(float64(fc.fireplace.Status.TargetTempertaure))
 		mode := characteristic.TargetHeatingCoolingStateAuto
 		if fc.overtemp.Load() {
