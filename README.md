@@ -50,11 +50,23 @@ The package installs `firecontrol`, sets up its systemd service, starts it, and 
 sudo cat /etc/default/firecontrol
 ```
 
-To upgrade, install the newer `.deb` the same way. The setup code and the pairing are kept.
+To upgrade, install the newer `.deb` the same way. The setup code and the pairing are kept, and so is your choice if you have run `sudo systemctl disable firecontrol`.
 
-To remove it, run `sudo apt remove firecontrol`. That keeps the setup code. `sudo apt purge firecontrol` also deletes the setup code, but still keeps the pairing in `/var/lib/firecontrol`, so installing again does not mean adding the fireplace to the Home app again. To forget the pairing as well, run `sudo rm -rf /var/lib/private/firecontrol /var/lib/firecontrol` and remove the accessory in the Home app.
+To remove it, run `sudo apt remove firecontrol`. That stops the service and keeps the setup code, and installing again starts it again. `sudo apt purge firecontrol` also deletes the setup code, but still keeps the pairing in `/var/lib/firecontrol`, so installing again does not mean adding the fireplace to the Home app again. To forget the pairing as well, run `sudo rm -rf /var/lib/private/firecontrol /var/lib/firecontrol` and remove the accessory in the Home app.
 
-**If you installed FireControl by hand before.** The package moves your `/etc/systemd/system/firecontrol.service` to `firecontrol.service.pre-package` and runs the packaged service instead, but only when that file is the unit this project used to tell people to install. A customised unit is left alone, with a warning, and keeps overriding the packaged one. Your setup code in `/etc/default/firecontrol` and your pairing in `/var/lib/firecontrol` are not touched. The old copy at `/usr/local/bin/firecontrol` is not touched either, so delete it yourself, because it comes first in your `PATH`.
+**If you installed FireControl by hand before.** A copy of the service in `/etc/systemd/system` overrides the packaged one, so the package replaces only files that are exactly what this project used to tell people to install, and leaves everything else alone:
+
+- `/etc/systemd/system/firecontrol.service`, when it runs `/usr/local/bin/firecontrol start-homekit-accessory --data-dir /var/lib/firecontrol`, is moved to `firecontrol.service.pre-package`.
+- A drop-in in `/etc/systemd/system/firecontrol.service.d/` that only swaps in `/usr/local/bin/firecontrol --debug start-homekit-accessory --data-dir /var/lib/firecontrol` is renamed to end in `.pre-package`. Debug logging is switched on by `FIRECONTROL_DEBUG=true`, which the package adds to `/etc/default/firecontrol`.
+- Your setup code in `/etc/default/firecontrol` and your pairing in `/var/lib/firecontrol` are not changed.
+
+At the end of the install, the package asks systemd which program the service will run. If that is not `/usr/bin/firecontrol`, because a unit or drop-in of yours was left alone, it prints the program, names the files that decide it, and what to edit. Then run `sudo systemctl daemon-reload && sudo systemctl restart firecontrol`. To check at any time:
+
+```bash
+systemctl show firecontrol -p ExecStart -p FragmentPath -p DropInPaths
+```
+
+The old copy at `/usr/local/bin/firecontrol` is never removed by the package, and it comes first in your `PATH`. Delete it yourself only once that command shows `/usr/bin/firecontrol`; until then the service may be running it.
 
 ### macOS (Homebrew)
 
@@ -68,7 +80,9 @@ Homebrew does not set FireControl up as a background service. Run it in a termin
 firecontrol start-homekit-accessory --homekit-pin 31415926
 ```
 
-The Homebrew install has not been tried on a Mac yet.
+The cask is not signed or notarized by Apple, so it removes the macOS quarantine flag from the binary after installing. Homebrew 6 and later asks you to trust taps that are not its own. Installing with the full name above trusts just this one cask, so no extra step is needed. Uninstall with `brew uninstall --cask firecontrol`.
+
+The cask was installed and uninstalled on one Mac (Apple silicon, macOS 26, Homebrew 7.0.20), from a local copy of the release archive, and `firecontrol --version` ran. Running the accessory on a Mac has not been tried.
 
 ### From source
 
@@ -126,11 +140,12 @@ With the `.deb` package, the service reads `/etc/default/firecontrol`. Set the o
 | `--data-dir` | `FIRECONTROL_DATA_DIR` | Stores the HomeKit identity and pairings. Keep it between restarts, or the Home app loses the accessory and it must be removed and added again. The service uses `/var/lib/firecontrol`. Without the option, it is `firecontrol` in your user config directory. |
 | `--overtemp` | `FIRECONTROL_OVERTEMP` | Heat is the starting mode; `--overtemp=false` starts in Auto. A mode chosen in the Home app overrides it. |
 | `--serial`, `--pin` | | With one fireplace on the network, neither is needed. With several, pass the serial and PIN that `firecontrol search` prints. |
+| `--debug` | `FIRECONTROL_DEBUG` | Logs every request the Home app sends. The flag goes before the command: `firecontrol --debug start-homekit-accessory`. |
 | `--ip` | | The fireplace's IP address, which skips the broadcast search. Use it if broadcasts don't reach the fireplace. It needs `--serial`. |
 | `--interface` | | The network interface to advertise the accessory on, such as `eth0`. Repeat for several. Default: all. |
 | `--homekit-port` | | The TCP port of the accessory. 0, the default, picks a random port. |
 
-FireControl keeps searching until the fireplace answers, so it can start before the network is up. To see every request the Home app sends, run `firecontrol --debug start-homekit-accessory`.
+FireControl keeps searching until the fireplace answers, so it can start before the network is up. To see every request the Home app sends, run `firecontrol --debug start-homekit-accessory`, or set `FIRECONTROL_DEBUG=true` in `/etc/default/firecontrol` for the service.
 
 With the `.deb` package, follow the log with `journalctl -u firecontrol -f`, and manage the service with `sudo systemctl status firecontrol`, `restart` and `stop`.
 
