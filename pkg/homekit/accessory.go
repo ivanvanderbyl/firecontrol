@@ -19,6 +19,7 @@ import (
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
 	"github.com/brutella/hap/log"
+	"github.com/brutella/hap/service"
 	slogctx "github.com/veqryn/slog-context"
 
 	"github.com/ivanvanderbyl/escea-fireplace/pkg/firecontrol"
@@ -40,6 +41,16 @@ type (
 		lastRefresh atomic.Int64
 		// offline is only used by Run, to log when the fireplace stops and starts answering.
 		offline bool
+
+		// autoOffSwitch is the "Off at Target Temperature" switch in the Home app.
+		autoOffSwitch *service.Switch
+		// autoOff is the switch's state. HomeKit writes it and Run reads it, so it is atomic.
+		autoOff atomic.Bool
+		// store persists the switch across restarts. Nil in tests.
+		store hap.Store
+		// wasBelowTarget is whether the fire was on and the room below the target at
+		// the last refresh. Only used by Run.
+		wasBelowTarget bool
 	}
 
 	Instruction interface {
@@ -176,7 +187,11 @@ func AccessoryAction(c *cli.Context) error {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return errors.Wrap(err, "creating data directory")
 	}
-	server, err := hap.NewServer(hap.NewFsStore(dataDir), controller.accessory.A)
+	controller.store = hap.NewFsStore(dataDir)
+	if b, err := controller.store.Get(autoOffStoreKey); err == nil {
+		controller.setAutoOff(string(b) == "1")
+	}
+	server, err := hap.NewServer(controller.store, controller.accessory.A)
 	if err != nil {
 		return errors.Wrap(err, "creating HomeKit server")
 	}
@@ -192,6 +207,7 @@ func AccessoryAction(c *cli.Context) error {
 		"name", controller.accessory.Name(),
 		"setup-code", setupCode[:3]+"-"+setupCode[3:5]+"-"+setupCode[5:],
 		"paired", server.IsPaired(),
+		"off-at-target", controller.autoOff.Load(),
 		"data-dir", dataDir,
 	)
 	if err := server.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
@@ -356,6 +372,7 @@ func (fc *FireplaceController) refresh(ctx context.Context) {
 		"target-temperature", fc.fireplace.Status.TargetTempertaure,
 		"status", fireplaceStatusString(fc.fireplace.Status),
 	)
+	fc.checkAutoOff(ctx)
 }
 
 // findNewAddress searches for the fireplace by serial number and reports
@@ -374,6 +391,39 @@ func (fc *FireplaceController) findNewAddress(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// autoOffStoreKey is the key in the HomeKit data directory that stores the auto-off switch.
+const autoOffStoreKey = "autoOff"
+
+// checkAutoOff switches the fireplace off when the room has just risen to the
+// target temperature and the "Off at Target Temperature" switch is on.
+//
+// It only acts on the room crossing the target while the fire is on, so a fire
+// turned on in an already warm room keeps running under its own thermostat.
+func (fc *FireplaceController) checkAutoOff(ctx context.Context) {
+	s := fc.fireplace.Status
+	reached := s.IsOn && s.CurrentTemperature >= s.TargetTempertaure
+	crossed := reached && fc.wasBelowTarget
+	fc.wasBelowTarget = s.IsOn && s.CurrentTemperature < s.TargetTempertaure
+	if !crossed || !fc.autoOff.Load() {
+		return
+	}
+
+	slog.InfoContext(ctx, "Room reached target temperature; switching the fireplace off",
+		"room-temperature", s.CurrentTemperature, "target-temperature", s.TargetTempertaure)
+	if err := fc.fireplace.PowerOff(); err != nil {
+		slog.ErrorContext(ctx, "Failed to switch the fireplace off at target temperature", "error", err)
+		return
+	}
+	if err := fc.refreshStatus(); err != nil {
+		slog.WarnContext(ctx, "Failed to refresh after switching off", "error", err)
+	}
+}
+
+func (fc *FireplaceController) setAutoOff(on bool) {
+	fc.autoOff.Store(on)
+	fc.autoOffSwitch.On.SetValue(on)
 }
 
 // isOnline reports whether the fireplace answered recently enough for its
@@ -410,6 +460,27 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 	fc.failWhenStale(acc.Thermostat.TargetTemperature.C)
 	fc.failWhenStale(acc.Thermostat.CurrentHeatingCoolingState.C)
 	fc.failWhenStale(acc.Thermostat.TargetHeatingCoolingState.C)
+
+	// A standard Switch, because the Home app does not show custom characteristics.
+	fc.autoOffSwitch = service.NewSwitch()
+	name := characteristic.NewName()
+	name.SetValue("Off at Target Temperature")
+	fc.autoOffSwitch.AddC(name.C)
+	fc.autoOffSwitch.On.OnSetRemoteValue(func(on bool) error {
+		slog.InfoContext(ctx, "Off at Target Temperature set", "on", on)
+		fc.autoOff.Store(on)
+		if fc.store == nil {
+			return nil
+		}
+		v := "0"
+		if on {
+			v = "1"
+		}
+		return errors.Wrap(fc.store.Set(autoOffStoreKey, []byte(v)), "saving Off at Target Temperature")
+	})
+	acc.Thermostat.Primary = true
+	acc.Thermostat.AddS(fc.autoOffSwitch.S) // links the switch to the thermostat
+	acc.AddS(fc.autoOffSwitch.S)
 
 	acc.Thermostat.TargetTemperature.SetStepValue(1)
 	acc.Thermostat.TargetTemperature.SetMaxValue(30)

@@ -32,6 +32,7 @@ firecontrol start-homekit-accessory --homekit-pin 31415926 --data-dir /var/lib/f
 - The command keeps searching until the fireplace answers, so it can start before the network is up.
 - If the fireplace stops answering, for example after a power cut, the Home app shows No Response once its last status is more than 75 seconds old, instead of a stale state. The command searches for the fireplace again in case it came back on a new IP address.
 - If the machine running the command shuts down cleanly, it withdraws the accessory from the network and the Home app shows No Response. If it loses power, the Home app shows No Response once it can no longer reach the accessory. In both cases the Home app can't tell whether the fireplace or this machine is down.
+- The accessory has an **Off at Target Temperature** switch. When it is on and the fire is running, the fire is switched off the first time the room temperature rises to the target, and it stays off until you turn it on again. It starts off, is remembered across restarts, and does nothing when the fire is turned on in a room that is already warm. Escea fires also have a built-in "Overtemp Shut Off Mode", set on the remote, that turns the burners off above the target and relights them when the room cools.
 - To see every request the Home app sends, run `firecontrol --debug start-homekit-accessory`.
 
 To run it as a service, copy the binary to `/usr/local/bin/firecontrol`, then:
