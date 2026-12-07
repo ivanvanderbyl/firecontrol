@@ -11,6 +11,9 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
+// version is set at build time by the release build.
+var version = "dev"
+
 func main() {
 	commonFlags := []cli.Flag{
 		&cli.StringFlag{
@@ -21,8 +24,9 @@ func main() {
 	}
 
 	app := &cli.App{
-		Name:  "firecontrol",
-		Usage: "Remote control for Escea fireplaces",
+		Name:    "firecontrol",
+		Usage:   "Remote control for Escea fireplaces",
+		Version: version,
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:  "debug",

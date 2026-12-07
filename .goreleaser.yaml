@@ -1,36 +1,112 @@
-# This is an example .goreleaser.yml file with some sensible defaults.
-# Make sure to check the documentation at https://goreleaser.com
-
-# The lines below are called `modelines`. See `:help modeline`
-# Feel free to remove those if you don't want/need to use them.
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 # vim: set ts=2 sw=2 tw=0 fo=cnqoj
+#
+# Builds the release archives, the .deb packages and the Homebrew cask.
+# See docs/releasing.md for how a release is published.
 
 version: 2
 
-before:
-  hooks:
-    # You may remove this if you don't use go modules.
-    - go mod tidy
+project_name: firecontrol
 
 builds:
-  - env:
+  - id: firecontrol
+    main: ./cmd/
+    binary: firecontrol
+    env:
       - CGO_ENABLED=0
     goos:
       - linux
       - darwin
-    main: ./cmd/
+    goarch:
+      - amd64
+      - arm64
+      - arm
+    goarm:
+      # 6 is the baseline of 32-bit Raspberry Pi OS, so one build runs on every
+      # 32-bit Raspberry Pi, from the Zero and 1 up.
+      - "6"
+    ignore:
+      - goos: darwin
+        goarch: arm
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
-  - format: tar.gz
-    # this name template makes the OS and Arch compatible with the results of `uname`.
+  - id: firecontrol
+    formats: [tar.gz]
     name_template: >-
-      {{ .ProjectName }}_
-      {{- title .Os }}_
-      {{- if eq .Arch "amd64" }}x86_64
-      {{- else if eq .Arch "386" }}i386
-      {{- else }}{{ .Arch }}{{ end }}
-      {{- if .Arm }}v{{ .Arm }}{{ end }}
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}
+    files:
+      - LICENSE
+      - README.md
+      - firecontrol.service
+
+checksum:
+  name_template: checksums.txt
+
+# Debian, Ubuntu and Raspberry Pi OS. The architectures are amd64, arm64 (64-bit
+# Raspberry Pi OS) and armhf (32-bit Raspberry Pi OS).
+nfpms:
+  - id: firecontrol
+    package_name: firecontrol
+    file_name_template: "{{ .ConventionalFileName }}"
+    homepage: https://github.com/ivanvanderbyl/firecontrol
+    maintainer: Ivan Vanderbyl <ivanvanderbyl@gmail.com>
+    description: |-
+      HomeKit accessory for Escea gas fireplaces
+       Shows an Escea fireplace in the Apple Home app as a thermostat, so you can
+       turn it on and off and set its temperature from your phone or with Siri.
+       Runs as a systemd service on an always-on machine on the same network as
+       the fireplace. Unofficial: not affiliated with Escea or Apple.
+    license: MIT
+    section: misc
+    priority: optional
+    formats:
+      - deb
+    contents:
+      - src: firecontrol.service
+        dst: /lib/systemd/system/firecontrol.service
+      - src: README.md
+        dst: /usr/share/doc/firecontrol/README.md
+      - src: LICENSE
+        dst: /usr/share/doc/firecontrol/copyright
+    scripts:
+      postinstall: packaging/postinstall.sh
+      preremove: packaging/preremove.sh
+      postremove: packaging/postremove.sh
+
+# Homebrew on macOS. GoReleaser pushes Casks/firecontrol.rb to the tap when a tag
+# is released. The tap repository and the token are created by hand once.
+homebrew_casks:
+  - name: firecontrol
+    ids:
+      - firecontrol
+    homepage: https://github.com/ivanvanderbyl/firecontrol
+    description: HomeKit accessory and CLI for Escea gas fireplaces
+    skip_upload: auto
+    repository:
+      owner: ivanvanderbyl
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    # The binary is not signed or notarized by Apple, so macOS would refuse to
+    # run a quarantined download.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/firecontrol"]
+          end
+    caveats: |
+      firecontrol is not packaged as a background service on macOS. To add the
+      fireplace to the Home app, run this in a terminal and leave it open:
+
+        firecontrol start-homekit-accessory --homekit-pin 31415926
+
+      Choose your own 8-digit code instead of 31415926. This is an unofficial
+      project, not affiliated with Escea or Apple.
 
 changelog:
   sort: asc
@@ -38,3 +114,7 @@ changelog:
     exclude:
       - "^docs:"
       - "^test:"
+
+release:
+  # A tag such as v1.0.0-rc1 is published as a pre-release, and does not update the tap.
+  prerelease: auto
