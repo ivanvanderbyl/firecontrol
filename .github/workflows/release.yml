@@ -1,10 +1,21 @@
 name: Release
 
-# Pushing a tag such as v1.0.0 publishes a GitHub release with the archives, the
-# .deb packages and checksums, and updates the Homebrew tap. See docs/releasing.md.
+# Publishes a GitHub release with the archives, the .deb packages and checksums,
+# and updates the Homebrew tap when its token is set. It runs for the tag that
+# "Tag merged PRs" creates when a pull request is merged, and for a tag such as
+# v1.0.0 that a person pushes. See docs/releasing.md.
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to release, such as v0.1.1.
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_GITHUB_TOKEN:
+        required: false
 
 permissions:
   contents: write
@@ -12,10 +23,15 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # One at a time, so an older release cannot finish last and overwrite the tap.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -25,6 +41,8 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ inputs.tag || github.ref_name }}
           # A personal access token that can write to ivanvanderbyl/homebrew-tap;
-          # the workflow's own token cannot push to another repository.
+          # the workflow's own token cannot push to another repository. Without
+          # it, the release is published and the tap is skipped.
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

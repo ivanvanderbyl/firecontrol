@@ -1,0 +1,111 @@
+name: Tag merged PRs
+
+# Every pull request merged into main is tagged with the next patch version and
+# released. See docs/releasing.md.
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - closed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  preview-pr-tag:
+    if: github.event.pull_request.merged != true
+    runs-on: ubuntu-latest
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Determine next version
+        id: next-version
+        run: python3 scripts/gh/determine_highest_version_prefix.py
+
+      - name: Publish tag preview summary
+        env:
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+        run: |
+          next_tag="v${NEXT_VERSION}"
+          {
+            echo "### Release Tag Preview"
+            echo
+            echo "If merged, this PR will be tagged and released as \`$next_tag\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tag-merged-pr:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One at a time, so two pull requests merged together get different tags.
+    concurrency:
+      group: tag-merged-pr
+      cancel-in-progress: false
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Determine next version
+        id: next-version
+        run: python3 scripts/gh/determine_highest_version_prefix.py
+
+      - name: Tag merge commit
+        id: tag
+        env:
+          NEXT_VERSION: ${{ steps.next-version.outputs.version }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+        run: |
+          # When this job is run again, the merge commit already has its tag;
+          # release that one instead of creating the next.
+          existing=$(git tag --points-at "${MERGE_SHA}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          if [ -n "${existing}" ]; then
+            echo "Merge commit ${MERGE_SHA} is already tagged ${existing}"
+            echo "tag=${existing}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_name="v${NEXT_VERSION}"
+          echo "Tagging merge commit ${MERGE_SHA} as ${tag_name}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git tag "${tag_name}" "${MERGE_SHA}"
+          git push origin "${tag_name}"
+          echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
+
+  # A tag pushed by a workflow does not start other workflows, so the release
+  # workflow is called here instead of being left to its own tag trigger.
+  release:
+    needs: tag-merged-pr
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag-merged-pr.outputs.tag }}
+    secrets:
+      HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
