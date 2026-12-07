@@ -51,6 +51,10 @@ type (
 		// when it is not holding the fire off. Only used by Run, and never
 		// persisted, so a restart never relights the fire.
 		heldSince time.Time
+		// runningSince is when the fire was first seen on in this session, in
+		// either mode, including time Overtemp Shut Off holds it off. Zero when
+		// the fire is off and not held. Only used by Run.
+		runningSince time.Time
 	}
 
 	Instruction interface {
@@ -103,7 +107,7 @@ func Flags() []cli.Flag {
 		},
 		&cli.BoolFlag{
 			Name:     "overtemp",
-			Usage:    "Start in Heat mode, with Overtemp Shut Off: the fire switches off when the room rises above the target and relights once the room cools below it (after at least 5 minutes, and for up to 4 hours). --overtemp=false starts in Auto mode, which runs continuously. Choosing a mode in the Home app overrides this",
+			Usage:    "Start in Heat mode, with Overtemp Shut Off: the fire switches off when the room rises above the target and relights once the room cools below it (after at least 5 minutes). --overtemp=false starts in Auto mode, which runs continuously. In both modes the fire is switched off for good 2 hours after it was turned on. Choosing a mode in the Home app overrides this",
 			Value:    true,
 			EnvVars:  []string{"FIRECONTROL_OVERTEMP"},
 			Category: "Escea Fireplace Settings",
@@ -411,9 +415,9 @@ const (
 	// overtempMinOff is the shortest time the fire stays off before it is
 	// relit, so it does not cycle its ignition.
 	overtempMinOff = 5 * time.Minute
-	// overtempMaxOff is how long the fire is held off at most. After that it
-	// stays off, so a fire that was forgotten does not relight hours later.
-	overtempMaxOff = 4 * time.Hour
+	// maxRunTime is how long the fire runs at most in Heat or Auto mode,
+	// counted from when it was turned on. Then it is switched off and stays off.
+	maxRunTime = 2 * time.Hour
 )
 
 // modeStoreKey is the key in the HomeKit data directory that stores the mode.
@@ -433,6 +437,7 @@ const (
 	overtempPowerOff                // the room is above the target: switch the fire off and hold it off
 	overtempPowerOn                 // the room is below the target again: relight the fire
 	overtempRelease                 // stop holding the fire off and leave it off
+	overtempTimeUp                  // maxRunTime reached: switch the fire off if it is on, and leave it off
 )
 
 // overtempDecision works like Escea's own Overtemp Shut Off Mode: the fire
@@ -440,9 +445,14 @@ const (
 // below it. The LAN protocol cannot leave just the pilot lit, so the fire is
 // switched off entirely. heldFor is how long it has been held off, or a
 // negative duration when it is not held.
-func overtempDecision(s *firecontrol.Status, enabled bool, heldFor time.Duration) overtempAction {
+//
+// runFor is how long the fire has been running in this session, or negative
+// when it is off and not held.
+func overtempDecision(s *firecontrol.Status, enabled bool, heldFor, runFor time.Duration) overtempAction {
 	held := heldFor >= 0
 	switch {
+	case runFor >= maxRunTime && (s.IsOn || held):
+		return overtempTimeUp
 	case !enabled:
 		if held {
 			return overtempRelease
@@ -453,8 +463,6 @@ func overtempDecision(s *firecontrol.Status, enabled bool, heldFor time.Duration
 		}
 	case !held:
 		// Off, and not by us: never light it.
-	case heldFor >= overtempMaxOff:
-		return overtempRelease
 	case s.CurrentTemperature < s.TargetTempertaure && heldFor >= overtempMinOff:
 		return overtempPowerOn
 	}
@@ -467,13 +475,33 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 	if s.IsOn && !fc.heldSince.IsZero() {
 		fc.heldSince = time.Time{} // turned on again, by us or by hand
 	}
-	heldFor := time.Duration(-1)
+	now := time.Now()
+	switch {
+	case s.IsOn && fc.runningSince.IsZero():
+		fc.runningSince = now
+	case !s.IsOn && fc.heldSince.IsZero():
+		fc.runningSince = time.Time{} // turned off, so the next run starts a new limit
+	}
+	heldFor, runFor := time.Duration(-1), time.Duration(-1)
 	if !fc.heldSince.IsZero() {
-		heldFor = time.Since(fc.heldSince)
+		heldFor = now.Sub(fc.heldSince)
+	}
+	if !fc.runningSince.IsZero() {
+		runFor = now.Sub(fc.runningSince)
 	}
 	log := []any{"room-temperature", s.CurrentTemperature, "target-temperature", s.TargetTempertaure}
 
-	switch overtempDecision(s, fc.overtemp.Load(), heldFor) {
+	switch overtempDecision(s, fc.overtemp.Load(), heldFor, runFor) {
+	case overtempTimeUp:
+		slog.InfoContext(ctx, "Fire has run for the maximum time; switching it off", append(log, "max-run-time", maxRunTime)...)
+		if s.IsOn {
+			if err := fc.fireplace.PowerOff(); err != nil {
+				slog.ErrorContext(ctx, "Failed to switch the fire off at the maximum run time", "error", err)
+				return
+			}
+		}
+		fc.heldSince = time.Time{}
+		fc.runningSince = time.Time{}
 	case overtempPowerOff:
 		slog.InfoContext(ctx, "Overtemp Shut Off: room is above target; switching the fire off until it cools", log...)
 		if err := fc.fireplace.PowerOff(); err != nil {
@@ -489,7 +517,7 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 		}
 		fc.heldSince = time.Time{}
 	case overtempRelease:
-		fc.release(ctx, "held off for the maximum time")
+		fc.release(ctx, "Auto mode chosen")
 		return
 	default:
 		return
