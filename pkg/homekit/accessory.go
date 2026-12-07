@@ -27,14 +27,26 @@ import (
 )
 
 type (
+	// fireplaceRPC is the requests the controller sends to the fireplace.
+	// Refresh updates the Status of the controller's fireplace. Tests fake it.
+	fireplaceRPC interface {
+		Refresh() error
+		PowerOn() error
+		PowerOff() error
+		SetTemperature(newTemp int) error
+	}
+
 	FireplaceController struct {
 		fireplace *firecontrol.Fireplace
+		rpc       fireplaceRPC
 		accessory *accessory.Thermostat
 		queue     chan Envelope
+		now       func() time.Time
 
-		// rediscover searches for the fireplace again when it stops answering,
-		// in case it came back from a power cut with a new IP address.
-		rediscover bool
+		// search finds the fireplaces on the network. The controller searches
+		// when the fireplace stops answering, in case it came back from a power
+		// cut with a new IP address. Nil with --ip, which skips searching.
+		search func() ([]*firecontrol.Fireplace, error)
 		// lastRefresh is when the fireplace last answered, in Unix nanoseconds.
 		// HTTP handlers read it, so it is atomic.
 		lastRefresh atomic.Int64
@@ -43,18 +55,25 @@ type (
 
 		// overtemp is true in Heat mode, which heats to the target with
 		// Overtemp Shut Off, and false in Auto mode, which runs continuously.
-		// HomeKit writes it and Run reads it, so it is atomic.
+		// Run writes it and the startup log reads it, so it is atomic.
 		overtemp atomic.Bool
-		// store persists the mode across restarts. Nil in tests.
+		// store persists the mode and runningSince across restarts.
 		store hap.Store
 		// heldSince is when Overtemp Shut Off last switched the fire off; zero
 		// when it is not holding the fire off. Only used by Run, and never
-		// persisted, so a restart never relights the fire.
+		// persisted, so a restart never relights the fire. Any request the
+		// fireplace does not answer ends the hold, because the fire may have
+		// lost power.
 		heldSince time.Time
-		// runningSince is when the fire was first seen on in this session, in
-		// either mode, including time Overtemp Shut Off holds it off. Zero when
-		// the fire is off and not held. Only used by Run.
+		// runningSince is when the current run started: when the fire was turned
+		// on in the Home app or first seen on. The run includes the time
+		// Overtemp Shut Off holds the fire off, and ends when the fire is seen
+		// off and not held. Zero between runs. Only used by Run. Change it with
+		// setRunningSince, which persists it so a restart keeps the run limit.
 		runningSince time.Time
+		// litAt is when POWER_ON was last sent; zero once the fire is seen on.
+		// The fire can report off while it lights, which does not end the run.
+		litAt time.Time
 	}
 
 	Instruction interface {
@@ -65,8 +84,15 @@ type (
 		Temperature int
 	}
 
+	// SetPowerInstruction turns the fire off, or on in the current mode.
 	SetPowerInstruction struct {
 		Power bool
+	}
+
+	// SetModeInstruction turns the fire on in Heat mode, with Overtemp Shut
+	// Off, or in Auto mode.
+	SetModeInstruction struct {
+		Overtemp bool
 	}
 
 	Envelope struct {
@@ -77,6 +103,7 @@ type (
 
 func (i SetTemperatureInstruction) isInstruction() {}
 func (i SetPowerInstruction) isInstruction()       {}
+func (i SetModeInstruction) isInstruction()        {}
 
 const (
 	refreshInterval = 30 * time.Second
@@ -186,25 +213,16 @@ func AccessoryAction(c *cli.Context) error {
 		return err
 	}
 
-	ctx = slogctx.Append(ctx, "serial", fireplace.Serial) // not the IP, which can change after a power cut
-	controller := &FireplaceController{
-		fireplace:  fireplace,
-		queue:      make(chan Envelope),
-		rediscover: c.String("ip") == "",
-	}
-	controller.createAccessory(ctx)
-
 	// hap.NewFsStore panics when it cannot create the directory, so create it here.
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return errors.Wrap(err, "creating data directory")
 	}
-	// The mode last chosen in the Home app, or --overtemp before one is chosen.
-	controller.store = hap.NewFsStore(dataDir)
-	overtemp := c.Bool("overtemp")
-	if b, err := controller.store.Get(modeStoreKey); err == nil {
-		overtemp = string(b) != "auto"
+
+	ctx = slogctx.Append(ctx, "serial", fireplace.Serial) // not the IP, which can change after a power cut
+	controller := newFireplaceController(ctx, fireplace, hap.NewFsStore(dataDir), c.Bool("overtemp"))
+	if c.String("ip") == "" {
+		controller.search = firecontrol.SearchForFireplaces
 	}
-	controller.overtemp.Store(overtemp)
 	server, err := hap.NewServer(controller.store, controller.accessory.A)
 	if err != nil {
 		return errors.Wrap(err, "creating HomeKit server")
@@ -229,6 +247,29 @@ func AccessoryAction(c *cli.Context) error {
 	}
 	slog.Info("HomeKit accessory server stopped")
 	return nil
+}
+
+// newFireplaceController returns a controller for fireplace that keeps its
+// state in store. overtemp is the mode before one is chosen in the Home app.
+func newFireplaceController(ctx context.Context, fireplace *firecontrol.Fireplace, store hap.Store, overtemp bool) *FireplaceController {
+	fc := &FireplaceController{
+		fireplace: fireplace,
+		rpc:       fireplace,
+		queue:     make(chan Envelope),
+		now:       time.Now,
+		store:     store,
+	}
+	if b, err := store.Get(modeStoreKey); err == nil {
+		overtemp = string(b) != "auto"
+	}
+	fc.overtemp.Store(overtemp)
+	if b, err := store.Get(runningSinceStoreKey); err == nil {
+		if t, err := time.Parse(time.RFC3339, string(b)); err == nil {
+			fc.runningSince = t
+		}
+	}
+	fc.createAccessory(ctx)
+	return fc
 }
 
 // defaultSetupCode is brutella/hap's default HomeKit setup code.
@@ -331,20 +372,67 @@ func (fc *FireplaceController) Run(ctx context.Context) {
 			fc.refresh(ctx)
 		case msg := <-fc.queue:
 			slog.DebugContext(ctx, "Received instruction", "instruction", msg.Instruction)
-			switch i := msg.Instruction.(type) {
-			case SetTemperatureInstruction:
-				msg.responseChan <- fc.fireplace.SetTemperature(i.Temperature)
-			case SetPowerInstruction:
-				// A person chose the power state, so Overtemp Shut Off stops holding the fire off.
-				fc.release(ctx, "power set from HomeKit")
-				if i.Power {
-					msg.responseChan <- fc.fireplace.PowerOn()
-				} else {
-					msg.responseChan <- fc.fireplace.PowerOff()
-				}
-			}
+			msg.responseChan <- fc.handle(ctx, msg.Instruction)
 		}
 	}
+}
+
+// handle executes one instruction from HomeKit.
+func (fc *FireplaceController) handle(ctx context.Context, instruction Instruction) error {
+	switch i := instruction.(type) {
+	case SetTemperatureInstruction:
+		err := fc.rpc.SetTemperature(i.Temperature)
+		if err != nil && !errors.Is(err, firecontrol.ErrInvalidTemperature) {
+			fc.release(ctx, "fireplace not answering")
+		}
+		return err
+	case SetModeInstruction:
+		return fc.turnOn(ctx, i.Overtemp)
+	case SetPowerInstruction:
+		if i.Power {
+			return fc.turnOn(ctx, fc.overtemp.Load())
+		}
+		// A person chose off, so Overtemp Shut Off stops holding the fire off,
+		// whether or not the fire answers.
+		fc.release(ctx, "turned off from HomeKit")
+		fc.litAt = time.Time{}
+		return fc.rpc.PowerOff()
+	}
+	return fmt.Errorf("unknown instruction %T", instruction)
+}
+
+// turnOn handles Heat or Auto being chosen in the Home app. It lights the fire
+// unless it is already burning, and then changes the mode, so the mode stays
+// as it was when the fire does not answer.
+func (fc *FireplaceController) turnOn(ctx context.Context, overtemp bool) error {
+	// The last status is up to refreshInterval old, and the fire may have been
+	// switched from its remote since.
+	if err := fc.refreshStatus(); err != nil {
+		fc.release(ctx, "fireplace not answering")
+		return err
+	}
+	now := fc.now()
+	if !fc.fireplace.Status.IsOn {
+		if err := fc.rpc.PowerOn(); err != nil {
+			fc.release(ctx, "fireplace not answering")
+			return err
+		}
+		// A person lit it, so it runs for the full time from now.
+		fc.litAt = now
+		fc.setRunningSince(ctx, now)
+	} else if !fc.runningSince.IsZero() && now.Sub(fc.runningSince) >= maxRunTime {
+		// It was being switched off at the run limit, and a person wants it on.
+		fc.setRunningSince(ctx, now)
+	}
+	fc.heldSince = time.Time{}
+
+	if fc.overtemp.Swap(overtemp) != overtemp {
+		slog.InfoContext(ctx, "Mode set", "mode", modeName(overtemp))
+	}
+	if err := fc.store.Set(modeStoreKey, []byte(modeName(overtemp))); err != nil {
+		slog.WarnContext(ctx, "Failed to save mode", "error", err)
+	}
+	return nil
 }
 
 // execute queues an instruction for Run and waits for its result.
@@ -365,12 +453,16 @@ func (fc *FireplaceController) execute(ctx context.Context, instruction Instruct
 
 func (fc *FireplaceController) refresh(ctx context.Context) {
 	err := fc.refreshStatus()
-	if err != nil && fc.rediscover && fc.findNewAddress(ctx) {
-		err = fc.refreshStatus()
+	if err != nil {
+		// The fire may have lost power or been turned off by hand; never
+		// relight it later, even if it answers again in a moment from a new
+		// address.
+		fc.release(ctx, "fireplace not answering")
+		if fc.search != nil && fc.findNewAddress(ctx) {
+			err = fc.refreshStatus()
+		}
 	}
 	if err != nil {
-		// The fire may have lost power or been turned off by hand; never relight it later.
-		fc.release(ctx, "fireplace not answering")
 		if !fc.offline {
 			fc.offline = true
 			slog.WarnContext(ctx, "Fireplace stopped answering; HomeKit shows No Response once its last status is stale",
@@ -396,7 +488,7 @@ func (fc *FireplaceController) refresh(ctx context.Context) {
 // findNewAddress searches for the fireplace by serial number and reports
 // whether it now has a different address, such as after a power cut.
 func (fc *FireplaceController) findNewAddress(ctx context.Context) bool {
-	found, err := firecontrol.SearchForFireplaces()
+	found, err := fc.search()
 	if err != nil {
 		slog.DebugContext(ctx, "Fireplace search failed", "error", err)
 		return false
@@ -418,10 +510,16 @@ const (
 	// maxRunTime is how long the fire runs at most in Heat or Auto mode,
 	// counted from when it was turned on. Then it is switched off and stays off.
 	maxRunTime = 2 * time.Hour
+	// lightingGrace is how long after POWER_ON the fire may still report off
+	// without that ending the run. Escea fires take about a minute to light.
+	lightingGrace = 2 * time.Minute
 )
 
-// modeStoreKey is the key in the HomeKit data directory that stores the mode.
-const modeStoreKey = "mode"
+// Keys in the HomeKit data directory.
+const (
+	modeStoreKey         = "mode"          // "heat" or "auto"
+	runningSinceStoreKey = "running-since" // RFC 3339 time; absent between runs
+)
 
 func modeName(overtemp bool) string {
 	if overtemp {
@@ -436,7 +534,6 @@ const (
 	overtempNone     overtempAction = iota
 	overtempPowerOff                // the room is above the target: switch the fire off and hold it off
 	overtempPowerOn                 // the room is below the target again: relight the fire
-	overtempRelease                 // stop holding the fire off and leave it off
 	overtempTimeUp                  // maxRunTime reached: switch the fire off if it is on, and leave it off
 )
 
@@ -446,17 +543,14 @@ const (
 // switched off entirely. heldFor is how long it has been held off, or a
 // negative duration when it is not held.
 //
-// runFor is how long the fire has been running in this session, or negative
-// when it is off and not held.
+// runFor is how long the current run has lasted, or negative between runs.
 func overtempDecision(s *firecontrol.Status, enabled bool, heldFor, runFor time.Duration) overtempAction {
 	held := heldFor >= 0
 	switch {
 	case runFor >= maxRunTime && (s.IsOn || held):
 		return overtempTimeUp
 	case !enabled:
-		if held {
-			return overtempRelease
-		}
+		// Auto: the fire is left to itself until the run limit.
 	case s.IsOn:
 		if s.CurrentTemperature > s.TargetTempertaure {
 			return overtempPowerOff
@@ -469,21 +563,25 @@ func overtempDecision(s *firecontrol.Status, enabled bool, heldFor, runFor time.
 	return overtempNone
 }
 
-// checkOvertemp applies Overtemp Shut Off after each status refresh.
+// checkOvertemp applies Overtemp Shut Off and the run limit after each status
+// refresh.
 func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 	s := fc.fireplace.Status
-	if s.IsOn && !fc.heldSince.IsZero() {
+	now := fc.now()
+	if s.IsOn {
 		fc.heldSince = time.Time{} // turned on again, by us or by hand
+		fc.litAt = time.Time{}
 	}
-	now := time.Now()
+	held := !fc.heldSince.IsZero()
+	lighting := !fc.litAt.IsZero() && now.Sub(fc.litAt) < lightingGrace
 	switch {
-	case s.IsOn && fc.runningSince.IsZero():
-		fc.runningSince = now
-	case !s.IsOn && fc.heldSince.IsZero():
-		fc.runningSince = time.Time{} // turned off, so the next run starts a new limit
+	case !s.IsOn && !held && !lighting && !fc.runningSince.IsZero():
+		fc.setRunningSince(ctx, time.Time{}) // turned off, so the next run starts a new limit
+	case s.IsOn && fc.runningSince.IsZero(), fc.runningSince.After(now): // After: the clock was set back since the run was saved
+		fc.setRunningSince(ctx, now)
 	}
 	heldFor, runFor := time.Duration(-1), time.Duration(-1)
-	if !fc.heldSince.IsZero() {
+	if held {
 		heldFor = now.Sub(fc.heldSince)
 	}
 	if !fc.runningSince.IsZero() {
@@ -495,35 +593,50 @@ func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
 	case overtempTimeUp:
 		slog.InfoContext(ctx, "Fire has run for the maximum time; switching it off", append(log, "max-run-time", maxRunTime)...)
 		if s.IsOn {
-			if err := fc.fireplace.PowerOff(); err != nil {
+			if err := fc.rpc.PowerOff(); err != nil {
 				slog.ErrorContext(ctx, "Failed to switch the fire off at the maximum run time", "error", err)
 				return
 			}
 		}
+		// The run only ends once a later status shows the fire off, so
+		// POWER_OFF is sent again for as long as the fire still reports on.
 		fc.heldSince = time.Time{}
-		fc.runningSince = time.Time{}
 	case overtempPowerOff:
 		slog.InfoContext(ctx, "Overtemp Shut Off: room is above target; switching the fire off until it cools", log...)
-		if err := fc.fireplace.PowerOff(); err != nil {
+		if err := fc.rpc.PowerOff(); err != nil {
 			slog.ErrorContext(ctx, "Overtemp Shut Off: failed to switch the fire off", "error", err)
 			return
 		}
-		fc.heldSince = time.Now()
+		fc.heldSince = now
 	case overtempPowerOn:
 		slog.InfoContext(ctx, "Overtemp Shut Off: room is below target; relighting the fire", log...)
-		if err := fc.fireplace.PowerOn(); err != nil {
+		if err := fc.rpc.PowerOn(); err != nil {
 			slog.ErrorContext(ctx, "Overtemp Shut Off: failed to relight the fire", "error", err)
+			fc.release(ctx, "fireplace not answering")
 			return
 		}
 		fc.heldSince = time.Time{}
-	case overtempRelease:
-		fc.release(ctx, "Auto mode chosen")
-		return
+		fc.litAt = now
 	default:
 		return
 	}
 	if err := fc.refreshStatus(); err != nil {
-		slog.WarnContext(ctx, "Failed to refresh after Overtemp Shut Off", "error", err)
+		slog.WarnContext(ctx, "Failed to refresh after switching the fire", "error", err)
+		fc.release(ctx, "fireplace not answering")
+	}
+}
+
+// setRunningSince starts a run at t, or ends the run when t is zero.
+func (fc *FireplaceController) setRunningSince(ctx context.Context, t time.Time) {
+	fc.runningSince = t
+	var err error
+	if t.IsZero() {
+		err = fc.store.Delete(runningSinceStoreKey)
+	} else {
+		err = fc.store.Set(runningSinceStoreKey, []byte(t.UTC().Format(time.RFC3339)))
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to save when the fire was turned on", "error", err)
 	}
 }
 
@@ -534,8 +647,9 @@ func (fc *FireplaceController) release(ctx context.Context, reason string) {
 	}
 	fc.heldSince = time.Time{}
 	slog.InfoContext(ctx, "Overtemp Shut Off: leaving the fire off", "reason", reason)
-	if err := fc.refreshStatus(); err != nil {
-		slog.DebugContext(ctx, "Failed to refresh after releasing Overtemp Shut Off", "error", err)
+	// The tile showed Heat while the fire was held off; show it as off.
+	if err := fc.updateAccessory(); err != nil {
+		slog.DebugContext(ctx, "Failed to update HomeKit after releasing Overtemp Shut Off", "error", err)
 	}
 }
 
@@ -574,8 +688,6 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 	fc.failWhenStale(acc.Thermostat.CurrentHeatingCoolingState.C)
 	fc.failWhenStale(acc.Thermostat.TargetHeatingCoolingState.C)
 
-	// A standard Switch, because the Home app does not show custom characteristics.
-
 	acc.Thermostat.TargetTemperature.SetStepValue(1)
 	acc.Thermostat.TargetTemperature.SetMaxValue(30)
 
@@ -599,43 +711,47 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 		characteristic.TargetHeatingCoolingStateAuto,
 	}
 	acc.Thermostat.TargetHeatingCoolingState.OnSetRemoteValue(func(targetState int) error {
-		var power bool
+		var instruction Instruction
+		var state string
 		switch targetState {
-		case characteristic.TargetHeatingCoolingStateHeat, characteristic.TargetHeatingCoolingStateAuto:
-			power = true
-			overtemp := targetState == characteristic.TargetHeatingCoolingStateHeat
-			fc.overtemp.Store(overtemp)
-			slog.InfoContext(ctx, "Mode set", "mode", modeName(overtemp))
-			if fc.store != nil {
-				if err := fc.store.Set(modeStoreKey, []byte(modeName(overtemp))); err != nil {
-					slog.WarnContext(ctx, "Failed to save mode", "error", err)
-				}
-			}
+		case characteristic.TargetHeatingCoolingStateHeat:
+			instruction, state = SetModeInstruction{Overtemp: true}, "heat"
+		case characteristic.TargetHeatingCoolingStateAuto:
+			instruction, state = SetModeInstruction{Overtemp: false}, "auto"
 		case characteristic.TargetHeatingCoolingStateOff:
-			power = false
+			instruction, state = SetPowerInstruction{Power: false}, "off"
 		default:
 			slog.InfoContext(ctx, "Ignoring unsupported TargetHeatingCoolingState", "state", targetState)
 			return nil
 		}
 
-		slog.InfoContext(ctx, "Setting power state", "on", power)
-		if err := fc.execute(ctx, SetPowerInstruction{Power: power}); err != nil {
-			slog.ErrorContext(ctx, "Failed to set power state", "error", err, "on", power)
+		slog.InfoContext(ctx, "Setting power state", "state", state)
+		if err := fc.execute(ctx, instruction); err != nil {
+			slog.ErrorContext(ctx, "Failed to set power state", "error", err, "state", state)
 			return errors.Wrap(err, "setting power state")
 		}
-		slog.InfoContext(ctx, "Successfully set power state", "on", power)
+		slog.InfoContext(ctx, "Successfully set power state", "state", state)
 		return nil
 	})
 
 	fc.accessory = acc
 }
 
+// refreshStatus asks the fireplace for its status and shows it in HomeKit.
 func (fc *FireplaceController) refreshStatus() error {
-	err := fc.fireplace.Refresh()
-	if err != nil {
+	if err := fc.rpc.Refresh(); err != nil {
 		return errors.Wrap(err, "refreshing fireplace")
 	}
+	if err := fc.updateAccessory(); err != nil {
+		return err
+	}
+	fc.lastRefresh.Store(time.Now().UnixNano())
+	return nil
+}
 
+// updateAccessory shows the last status of the fireplace in HomeKit.
+func (fc *FireplaceController) updateAccessory() error {
+	var err error
 	th := fc.accessory.Thermostat
 	th.CurrentTemperature.SetValue(float64(fc.fireplace.Status.CurrentTemperature))
 
@@ -670,8 +786,6 @@ func (fc *FireplaceController) refreshStatus() error {
 			return errors.Wrap(err, "setting current heating cooling state")
 		}
 	}
-
-	fc.lastRefresh.Store(time.Now().UnixNano())
 	return nil
 }
 

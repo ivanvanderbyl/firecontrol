@@ -100,6 +100,10 @@ func NewFireplace(addr net.IP) *Fireplace {
 }
 
 func SearchForFireplaces() ([]*Fireplace, error) {
+	// The search listens on the UDP port that every RPC binds.
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+
 	conn, err := net.DialUDP("udp4",
 		&net.UDPAddr{IP: net.IPv4zero, Port: 0},
 		&net.UDPAddr{Port: fireplacePort, IP: net.IPv4bcast},
