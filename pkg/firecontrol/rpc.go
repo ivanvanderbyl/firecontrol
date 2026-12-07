@@ -3,6 +3,7 @@ package firecontrol
 import (
 	"errors"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -11,10 +12,17 @@ const (
 	timeout        = 3 * time.Second
 )
 
+// rpcMu serializes RPCs, because each one binds local UDP port 3300 and a
+// second concurrent call would fail with "address already in use".
+var rpcMu sync.Mutex
+
 func (f *Fireplace) rpc(command CommandCode, data []byte) (FireplaceData, error) {
 	if f.Addr == nil {
 		return nil, errors.New("fireplace address is nil")
 	}
+
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
 
 	conn, err := net.DialUDP("udp4", &net.UDPAddr{Port: fireplacePort}, f.Addr)
 	if err != nil {
@@ -23,7 +31,7 @@ func (f *Fireplace) rpc(command CommandCode, data []byte) (FireplaceData, error)
 	defer conn.Close()
 
 	statusPacket := marshalCommandPacket(command, data)
-	n, err := conn.Write(statusPacket)
+	_, err = conn.Write(statusPacket)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +40,7 @@ func (f *Fireplace) rpc(command CommandCode, data []byte) (FireplaceData, error)
 	conn.SetReadBuffer(readBufferSize)
 
 	buffer := make([]byte, readBufferSize)
-	_, _, err = conn.ReadFromUDP(buffer)
+	n, _, err := conn.ReadFromUDP(buffer)
 	if err != nil {
 		return nil, err
 	}

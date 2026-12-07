@@ -40,9 +40,11 @@ func TestCreatePacket(t *testing.T) {
 func TestParseFireplaceResponse(t *testing.T) {
 	a := assert.New(t)
 
-	fp, err := parseFireplaceResponse(mustDecode("4790040001A4ED06FE000000002A46"))
+	cmd, err := UnmarshalCommandPacket(mustDecode("4790040001A4ED06FE000000002A46"))
 	a.NoError(err)
-	a.EqualValues(Fireplace{
+	fp, err := handleResponse(cmd)
+	a.NoError(err)
+	a.EqualValues(&foundFireplacePayload{
 		Serial: 107757,
 		PIN:    1790,
 	}, fp)
@@ -61,9 +63,11 @@ func TestIsValidResponse(t *testing.T) {
 func TestParseStatusResponse(t *testing.T) {
 	a := assert.New(t)
 
-	status, err := parseStatusResponse(mustDecode("478006000100001B1800000000BA46"))
+	cmd, err := UnmarshalCommandPacket(mustDecode("478006000100001B1800000000BA46"))
 	a.NoError(err)
-	a.EqualValues(Status{
+	status, err := handleResponse(cmd)
+	a.NoError(err)
+	a.EqualValues(&Status{
 		IsOn:               true,
 		HasTimers:          false,
 		FlameEffectIsOn:    false,
@@ -95,10 +99,10 @@ func TestUnmarshalCommandPacket_Unknown(t *testing.T) {
 	r.NoError(err)
 	r.EqualValues(&Command{
 		StartByte: startByte,
-		CommandID: ResponseStatus,
+		CommandID: ResponsePowerOnAck,
 		DataSize:  0,
 		Data:      [10]byte{},
-		CRC:       uint8(186),
+		CRC:       uint8(0x8d),
 		EndByte:   endByte,
 	}, cmd)
 }
