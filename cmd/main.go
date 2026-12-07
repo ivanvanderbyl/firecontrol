@@ -145,21 +145,9 @@ func main() {
 			{
 				Name:        "start-homekit-accessory",
 				Action:      homekit.AccessoryAction,
-				Description: `Starts a HomeKit accessory server for each fireplaaace found on the network.`,
-				Flags: []cli.Flag{
-					&cli.IntFlag{
-						Name:     "pin",
-						Usage:    "Fireplace PIN, found on inside of remote control",
-						Category: "Escea Fireplace Settings",
-						Required: true,
-					},
-					&cli.IntFlag{
-						Name:     "serial",
-						Usage:    "Fireplace Serial Number, found on inside of remote control",
-						Category: "Escea Fireplace Settings",
-						Required: true,
-					},
-				},
+				Usage:       "Run a HomeKit accessory server for the fireplace",
+				Description: `Finds the fireplace on the network and serves it as a HomeKit thermostat until stopped.`,
+				Flags:       homekit.Flags(),
 			},
 		},
 	}

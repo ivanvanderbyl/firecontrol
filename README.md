@@ -20,10 +20,23 @@ firecontrol --help
 
 ## HomeKit integration
 
-FireControl can be integrated with HomeKit using the `firecontrol homekit-accessory` command.
+`firecontrol start-homekit-accessory` finds the fireplace on the local network and serves it to HomeKit as a thermostat. Run it on an always-on machine on the same network as the fireplace, such as a Raspberry Pi.
 
 ```bash
-firecontrol homekit-accessory --help
+firecontrol start-homekit-accessory --homekit-pin 31415926 --data-dir /var/lib/firecontrol
 ```
 
-You'll need to run this on a local server or Raspberry Pi that is always on and connected to the same network as the fireplace in order for it to remain available in HomeKit.
+- With one fireplace on the network, no `--serial` or `--pin` is needed. With several, pass the serial and PIN that `firecontrol search` prints.
+- `--homekit-pin` is the 8-digit code you enter in the Home app (Add Accessory, More options, then Fireplace). It defaults to `00102003`; it can also come from `FIRECONTROL_HOMEKIT_PIN`.
+- `--data-dir` stores the accessory's HomeKit identity and pairings. Keep it between restarts, or the Home app loses the accessory and it must be removed and added again.
+- The command keeps searching until the fireplace answers, so it can start before the network is up.
+
+To run it as a service, copy the binary to `/usr/local/bin/firecontrol`, then:
+
+```bash
+echo FIRECONTROL_HOMEKIT_PIN=31415926 | sudo tee /etc/default/firecontrol
+sudo cp firecontrol.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now firecontrol
+journalctl -u firecontrol -f
+```
