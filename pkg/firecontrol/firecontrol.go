@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -81,9 +82,9 @@ const (
 	startByte  = 0x47
 	endByte    = 0x46
 
-	// Temperature range for the fireplace based on v0.3 of spec
-	minTemperature = 3
-	maxTemperature = 31
+	// Temperature range for the fireplace: spec v0.3 says 3 < °C < 31
+	minTemperature = 4
+	maxTemperature = 30
 
 	// Fireplace broadcast port
 	fireplacePort = 3300
@@ -99,12 +100,16 @@ func NewFireplace(addr net.IP) *Fireplace {
 }
 
 func SearchForFireplaces() ([]*Fireplace, error) {
+	// The search listens on the UDP port that every RPC binds.
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+
 	conn, err := net.DialUDP("udp4",
 		&net.UDPAddr{IP: net.IPv4zero, Port: 0},
 		&net.UDPAddr{Port: fireplacePort, IP: net.IPv4bcast},
 	)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	defer conn.Close()
 
@@ -113,8 +118,7 @@ func SearchForFireplaces() ([]*Fireplace, error) {
 	// Create a UDP connection to listen for incoming packets
 	listener, err := net.ListenUDP("udp4", listenAddr)
 	if err != nil {
-		fmt.Println("Error listening on UDP:", err)
-		return nil, err
+		return nil, fmt.Errorf("listening on UDP port %d: %w", fireplacePort, err)
 	}
 	defer listener.Close()
 
@@ -141,12 +145,9 @@ func SearchForFireplaces() ([]*Fireplace, error) {
 			return nil, err
 		}
 
+		// Other traffic on port 3300, including our own broadcast, is not a reply to the search.
 		cmd, err := UnmarshalCommandPacket(buffer[:n])
-		if err != nil {
-			return nil, err
-		}
-
-		if cmd.CommandID != ResponseIAmAFire {
+		if err != nil || cmd.CommandID != ResponseIAmAFire {
 			continue
 		}
 
@@ -158,6 +159,11 @@ func SearchForFireplaces() ([]*Fireplace, error) {
 		fp, ok := data.(*foundFireplacePayload)
 		if !ok {
 			return nil, fmt.Errorf("unexpected data type: %T", data)
+		}
+
+		// A host with several interfaces on the fireplace's subnet can receive the same reply more than once.
+		if slices.ContainsFunc(fireplaces, func(f *Fireplace) bool { return f.Serial == fp.Serial }) {
+			continue
 		}
 
 		fireplaces = append(fireplaces, &Fireplace{
@@ -205,7 +211,8 @@ func marshalCommand(command CommandCode, data []byte) []byte {
 		panic("data size too large")
 	}
 
-	cmd.CRC = calculateCRC([]byte{byte(cmd.CommandID), cmd.DataSize})
+	// The CRC is the sum of bytes 2 to 13: command ID, data size and all data bytes.
+	cmd.CRC = calculateCRC(append([]byte{byte(cmd.CommandID), cmd.DataSize}, cmd.Data[:]...))
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, cmd)
 	return buf.Bytes()
@@ -236,7 +243,7 @@ func isValidResponse(packet []byte) bool {
 }
 
 func isValidCRC(packet []byte) bool {
-	crc := calculateCRC(packet[1:12])
+	crc := calculateCRC(packet[1:13]) // bytes 2 to 13
 	return crc == packet[13]
 }
 
@@ -271,37 +278,4 @@ func handleResponse(command *Command) (FireplaceData, error) {
 	}
 
 	return nil, fmt.Errorf("unknown command ID: %d", command.CommandID)
-}
-
-func parseFireplaceResponse(packet []byte) (Fireplace, error) {
-	if !isValidResponse(packet) {
-		return Fireplace{}, ErrInvalidResponse
-	}
-
-	data := packet[2 : 2+10] // Data is 10 bytes long
-	payload := foundFireplacePayload{}
-	err := binary.Read(bytes.NewReader(data), binary.BigEndian, &payload)
-	if err != nil {
-		return Fireplace{}, err
-	}
-
-	return Fireplace{
-		Serial: payload.Serial,
-		PIN:    payload.PIN,
-	}, nil
-}
-
-func parseStatusResponse(packet []byte) (*Status, error) {
-	if !isValidResponse(packet) {
-		return nil, ErrInvalidResponse
-	}
-
-	data := packet[3 : 3+10] // Data is 10 bytes long
-	payload := new(Status)
-	err := binary.Read(bytes.NewReader(data), binary.BigEndian, payload)
-	if err != nil {
-		return nil, err
-	}
-
-	return payload, nil
 }
