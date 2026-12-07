@@ -19,7 +19,6 @@ import (
 	"github.com/brutella/hap/accessory"
 	"github.com/brutella/hap/characteristic"
 	"github.com/brutella/hap/log"
-	"github.com/brutella/hap/service"
 	slogctx "github.com/veqryn/slog-context"
 
 	"github.com/ivanvanderbyl/escea-fireplace/pkg/firecontrol"
@@ -42,15 +41,16 @@ type (
 		// offline is only used by Run, to log when the fireplace stops and starts answering.
 		offline bool
 
-		// autoOffSwitch is the "Off at Target Temperature" switch in the Home app.
-		autoOffSwitch *service.Switch
-		// autoOff is the switch's state. HomeKit writes it and Run reads it, so it is atomic.
-		autoOff atomic.Bool
-		// store persists the switch across restarts. Nil in tests.
+		// overtemp is true in Heat mode, which heats to the target with
+		// Overtemp Shut Off, and false in Auto mode, which runs continuously.
+		// HomeKit writes it and Run reads it, so it is atomic.
+		overtemp atomic.Bool
+		// store persists the mode across restarts. Nil in tests.
 		store hap.Store
-		// wasBelowTarget is whether the fire was on and the room below the target at
-		// the last refresh. Only used by Run.
-		wasBelowTarget bool
+		// heldSince is when Overtemp Shut Off last switched the fire off; zero
+		// when it is not holding the fire off. Only used by Run, and never
+		// persisted, so a restart never relights the fire.
+		heldSince time.Time
 	}
 
 	Instruction interface {
@@ -99,6 +99,13 @@ func Flags() []cli.Flag {
 		&cli.StringFlag{
 			Name:     "ip",
 			Usage:    "IP address of the fireplace. Skips the broadcast search; needs --serial",
+			Category: "Escea Fireplace Settings",
+		},
+		&cli.BoolFlag{
+			Name:     "overtemp",
+			Usage:    "Start in Heat mode, with Overtemp Shut Off: the fire switches off when the room rises above the target and relights once the room cools below it (after at least 5 minutes, and for up to 4 hours). --overtemp=false starts in Auto mode, which runs continuously. Choosing a mode in the Home app overrides this",
+			Value:    true,
+			EnvVars:  []string{"FIRECONTROL_OVERTEMP"},
 			Category: "Escea Fireplace Settings",
 		},
 		&cli.StringFlag{
@@ -187,10 +194,13 @@ func AccessoryAction(c *cli.Context) error {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return errors.Wrap(err, "creating data directory")
 	}
+	// The mode last chosen in the Home app, or --overtemp before one is chosen.
 	controller.store = hap.NewFsStore(dataDir)
-	if b, err := controller.store.Get(autoOffStoreKey); err == nil {
-		controller.setAutoOff(string(b) == "1")
+	overtemp := c.Bool("overtemp")
+	if b, err := controller.store.Get(modeStoreKey); err == nil {
+		overtemp = string(b) != "auto"
 	}
+	controller.overtemp.Store(overtemp)
 	server, err := hap.NewServer(controller.store, controller.accessory.A)
 	if err != nil {
 		return errors.Wrap(err, "creating HomeKit server")
@@ -207,7 +217,7 @@ func AccessoryAction(c *cli.Context) error {
 		"name", controller.accessory.Name(),
 		"setup-code", setupCode[:3]+"-"+setupCode[3:5]+"-"+setupCode[5:],
 		"paired", server.IsPaired(),
-		"off-at-target", controller.autoOff.Load(),
+		"mode", modeName(controller.overtemp.Load()),
 		"data-dir", dataDir,
 	)
 	if err := server.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
@@ -321,6 +331,8 @@ func (fc *FireplaceController) Run(ctx context.Context) {
 			case SetTemperatureInstruction:
 				msg.responseChan <- fc.fireplace.SetTemperature(i.Temperature)
 			case SetPowerInstruction:
+				// A person chose the power state, so Overtemp Shut Off stops holding the fire off.
+				fc.release(ctx, "power set from HomeKit")
 				if i.Power {
 					msg.responseChan <- fc.fireplace.PowerOn()
 				} else {
@@ -353,6 +365,8 @@ func (fc *FireplaceController) refresh(ctx context.Context) {
 		err = fc.refreshStatus()
 	}
 	if err != nil {
+		// The fire may have lost power or been turned off by hand; never relight it later.
+		fc.release(ctx, "fireplace not answering")
 		if !fc.offline {
 			fc.offline = true
 			slog.WarnContext(ctx, "Fireplace stopped answering; HomeKit shows No Response once its last status is stale",
@@ -372,7 +386,7 @@ func (fc *FireplaceController) refresh(ctx context.Context) {
 		"target-temperature", fc.fireplace.Status.TargetTempertaure,
 		"status", fireplaceStatusString(fc.fireplace.Status),
 	)
-	fc.checkAutoOff(ctx)
+	fc.checkOvertemp(ctx)
 }
 
 // findNewAddress searches for the fireplace by serial number and reports
@@ -393,37 +407,108 @@ func (fc *FireplaceController) findNewAddress(ctx context.Context) bool {
 	return false
 }
 
-// autoOffStoreKey is the key in the HomeKit data directory that stores the auto-off switch.
-const autoOffStoreKey = "autoOff"
+const (
+	// overtempMinOff is the shortest time the fire stays off before it is
+	// relit, so it does not cycle its ignition.
+	overtempMinOff = 5 * time.Minute
+	// overtempMaxOff is how long the fire is held off at most. After that it
+	// stays off, so a fire that was forgotten does not relight hours later.
+	overtempMaxOff = 4 * time.Hour
+)
 
-// checkAutoOff switches the fireplace off when the room has just risen to the
-// target temperature and the "Off at Target Temperature" switch is on.
-//
-// It only acts on the room crossing the target while the fire is on, so a fire
-// turned on in an already warm room keeps running under its own thermostat.
-func (fc *FireplaceController) checkAutoOff(ctx context.Context) {
-	s := fc.fireplace.Status
-	reached := s.IsOn && s.CurrentTemperature >= s.TargetTempertaure
-	crossed := reached && fc.wasBelowTarget
-	fc.wasBelowTarget = s.IsOn && s.CurrentTemperature < s.TargetTempertaure
-	if !crossed || !fc.autoOff.Load() {
-		return
+// modeStoreKey is the key in the HomeKit data directory that stores the mode.
+const modeStoreKey = "mode"
+
+func modeName(overtemp bool) string {
+	if overtemp {
+		return "heat"
 	}
+	return "auto"
+}
 
-	slog.InfoContext(ctx, "Room reached target temperature; switching the fireplace off",
-		"room-temperature", s.CurrentTemperature, "target-temperature", s.TargetTempertaure)
-	if err := fc.fireplace.PowerOff(); err != nil {
-		slog.ErrorContext(ctx, "Failed to switch the fireplace off at target temperature", "error", err)
+type overtempAction int
+
+const (
+	overtempNone     overtempAction = iota
+	overtempPowerOff                // the room is above the target: switch the fire off and hold it off
+	overtempPowerOn                 // the room is below the target again: relight the fire
+	overtempRelease                 // stop holding the fire off and leave it off
+)
+
+// overtempDecision works like Escea's own Overtemp Shut Off Mode: the fire
+// goes off when the room exceeds the target and relights when the room falls
+// below it. The LAN protocol cannot leave just the pilot lit, so the fire is
+// switched off entirely. heldFor is how long it has been held off, or a
+// negative duration when it is not held.
+func overtempDecision(s *firecontrol.Status, enabled bool, heldFor time.Duration) overtempAction {
+	held := heldFor >= 0
+	switch {
+	case !enabled:
+		if held {
+			return overtempRelease
+		}
+	case s.IsOn:
+		if s.CurrentTemperature > s.TargetTempertaure {
+			return overtempPowerOff
+		}
+	case !held:
+		// Off, and not by us: never light it.
+	case heldFor >= overtempMaxOff:
+		return overtempRelease
+	case s.CurrentTemperature < s.TargetTempertaure && heldFor >= overtempMinOff:
+		return overtempPowerOn
+	}
+	return overtempNone
+}
+
+// checkOvertemp applies Overtemp Shut Off after each status refresh.
+func (fc *FireplaceController) checkOvertemp(ctx context.Context) {
+	s := fc.fireplace.Status
+	if s.IsOn && !fc.heldSince.IsZero() {
+		fc.heldSince = time.Time{} // turned on again, by us or by hand
+	}
+	heldFor := time.Duration(-1)
+	if !fc.heldSince.IsZero() {
+		heldFor = time.Since(fc.heldSince)
+	}
+	log := []any{"room-temperature", s.CurrentTemperature, "target-temperature", s.TargetTempertaure}
+
+	switch overtempDecision(s, fc.overtemp.Load(), heldFor) {
+	case overtempPowerOff:
+		slog.InfoContext(ctx, "Overtemp Shut Off: room is above target; switching the fire off until it cools", log...)
+		if err := fc.fireplace.PowerOff(); err != nil {
+			slog.ErrorContext(ctx, "Overtemp Shut Off: failed to switch the fire off", "error", err)
+			return
+		}
+		fc.heldSince = time.Now()
+	case overtempPowerOn:
+		slog.InfoContext(ctx, "Overtemp Shut Off: room is below target; relighting the fire", log...)
+		if err := fc.fireplace.PowerOn(); err != nil {
+			slog.ErrorContext(ctx, "Overtemp Shut Off: failed to relight the fire", "error", err)
+			return
+		}
+		fc.heldSince = time.Time{}
+	case overtempRelease:
+		fc.release(ctx, "held off for the maximum time")
+		return
+	default:
 		return
 	}
 	if err := fc.refreshStatus(); err != nil {
-		slog.WarnContext(ctx, "Failed to refresh after switching off", "error", err)
+		slog.WarnContext(ctx, "Failed to refresh after Overtemp Shut Off", "error", err)
 	}
 }
 
-func (fc *FireplaceController) setAutoOff(on bool) {
-	fc.autoOff.Store(on)
-	fc.autoOffSwitch.On.SetValue(on)
+// release stops Overtemp Shut Off holding the fire off; the fire stays off.
+func (fc *FireplaceController) release(ctx context.Context, reason string) {
+	if fc.heldSince.IsZero() {
+		return
+	}
+	fc.heldSince = time.Time{}
+	slog.InfoContext(ctx, "Overtemp Shut Off: leaving the fire off", "reason", reason)
+	if err := fc.refreshStatus(); err != nil {
+		slog.DebugContext(ctx, "Failed to refresh after releasing Overtemp Shut Off", "error", err)
+	}
 }
 
 // isOnline reports whether the fireplace answered recently enough for its
@@ -462,25 +547,6 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 	fc.failWhenStale(acc.Thermostat.TargetHeatingCoolingState.C)
 
 	// A standard Switch, because the Home app does not show custom characteristics.
-	fc.autoOffSwitch = service.NewSwitch()
-	name := characteristic.NewName()
-	name.SetValue("Off at Target Temperature")
-	fc.autoOffSwitch.AddC(name.C)
-	fc.autoOffSwitch.On.OnSetRemoteValue(func(on bool) error {
-		slog.InfoContext(ctx, "Off at Target Temperature set", "on", on)
-		fc.autoOff.Store(on)
-		if fc.store == nil {
-			return nil
-		}
-		v := "0"
-		if on {
-			v = "1"
-		}
-		return errors.Wrap(fc.store.Set(autoOffStoreKey, []byte(v)), "saving Off at Target Temperature")
-	})
-	acc.Thermostat.Primary = true
-	acc.Thermostat.AddS(fc.autoOffSwitch.S) // links the switch to the thermostat
-	acc.AddS(fc.autoOffSwitch.S)
 
 	acc.Thermostat.TargetTemperature.SetStepValue(1)
 	acc.Thermostat.TargetTemperature.SetMaxValue(30)
@@ -496,12 +562,27 @@ func (fc *FireplaceController) createAccessory(ctx context.Context) {
 		return nil
 	})
 
-	acc.Thermostat.TargetHeatingCoolingState.ValidVals = []int{characteristic.TargetHeatingCoolingStateHeat, characteristic.TargetHeatingCoolingStateOff}
+	// Heat heats to the target with Overtemp Shut Off; Auto runs continuously
+	// at the target, as the fire does by itself. The Home app only shows its
+	// own mode names, so these are the closest to "heat to temp" and "on".
+	acc.Thermostat.TargetHeatingCoolingState.ValidVals = []int{
+		characteristic.TargetHeatingCoolingStateOff,
+		characteristic.TargetHeatingCoolingStateHeat,
+		characteristic.TargetHeatingCoolingStateAuto,
+	}
 	acc.Thermostat.TargetHeatingCoolingState.OnSetRemoteValue(func(targetState int) error {
 		var power bool
 		switch targetState {
-		case characteristic.TargetHeatingCoolingStateHeat:
+		case characteristic.TargetHeatingCoolingStateHeat, characteristic.TargetHeatingCoolingStateAuto:
 			power = true
+			overtemp := targetState == characteristic.TargetHeatingCoolingStateHeat
+			fc.overtemp.Store(overtemp)
+			slog.InfoContext(ctx, "Mode set", "mode", modeName(overtemp))
+			if fc.store != nil {
+				if err := fc.store.Set(modeStoreKey, []byte(modeName(overtemp))); err != nil {
+					slog.WarnContext(ctx, "Failed to save mode", "error", err)
+				}
+			}
 		case characteristic.TargetHeatingCoolingStateOff:
 			power = false
 		default:
@@ -530,13 +611,24 @@ func (fc *FireplaceController) refreshStatus() error {
 	th := fc.accessory.Thermostat
 	th.CurrentTemperature.SetValue(float64(fc.fireplace.Status.CurrentTemperature))
 
-	if fc.fireplace.Status.IsOn {
+	held := !fc.heldSince.IsZero()
+	if fc.fireplace.Status.IsOn || held {
+		// While Overtemp Shut Off holds the fire off, HomeKit shows Heat mode
+		// but idle, so turning it off there cancels the relight.
 		th.TargetTemperature.SetValue(float64(fc.fireplace.Status.TargetTempertaure))
-		err = th.TargetHeatingCoolingState.SetValue(characteristic.TargetHeatingCoolingStateHeat)
+		mode := characteristic.TargetHeatingCoolingStateAuto
+		if fc.overtemp.Load() {
+			mode = characteristic.TargetHeatingCoolingStateHeat
+		}
+		err = th.TargetHeatingCoolingState.SetValue(mode)
 		if err != nil {
 			return errors.Wrap(err, "setting target heating cooling state")
 		}
-		err = th.CurrentHeatingCoolingState.SetValue(characteristic.CurrentHeatingCoolingStateHeat)
+		current := characteristic.CurrentHeatingCoolingStateHeat
+		if !fc.fireplace.Status.IsOn {
+			current = characteristic.CurrentHeatingCoolingStateOff
+		}
+		err = th.CurrentHeatingCoolingState.SetValue(current)
 		if err != nil {
 			return errors.Wrap(err, "setting current heating cooling state")
 		}

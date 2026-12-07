@@ -45,3 +45,31 @@ func TestReadsFailWhileFireplaceIsOffline(t *testing.T) {
 	_, status = temp.ValueRequest(nil)
 	a.Equal(hap.JsonStatusServiceCommunicationFailure, status)
 }
+
+func TestOvertempDecision(t *testing.T) {
+	const notHeld = time.Duration(-1)
+	status := func(on bool, room, target uint8) *firecontrol.Status {
+		return &firecontrol.Status{IsOn: on, CurrentTemperature: room, TargetTempertaure: target}
+	}
+
+	tests := []struct {
+		name    string
+		status  *firecontrol.Status
+		enabled bool
+		heldFor time.Duration
+		want    overtempAction
+	}{
+		{"on, room at target keeps burning", status(true, 25, 25), true, notHeld, overtempNone},
+		{"on, room above target switches off", status(true, 26, 25), true, notHeld, overtempPowerOff},
+		{"on, room above target, switch off", status(true, 26, 25), false, notHeld, overtempNone},
+		{"off by hand, room cold is never lit", status(false, 18, 25), true, notHeld, overtempNone},
+		{"held, room at target stays off", status(false, 25, 25), true, 10 * time.Minute, overtempNone},
+		{"held, room below target relights", status(false, 24, 25), true, overtempMinOff, overtempPowerOn},
+		{"held, room below target too soon", status(false, 24, 25), true, overtempMinOff - time.Second, overtempNone},
+		{"held too long is released", status(false, 24, 25), true, overtempMaxOff, overtempRelease},
+		{"held, switch turned off is released", status(false, 24, 25), false, 10 * time.Minute, overtempRelease},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, overtempDecision(tt.status, tt.enabled, tt.heldFor), tt.name)
+	}
+}
