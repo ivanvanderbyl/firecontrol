@@ -82,9 +82,9 @@ const (
 	startByte  = 0x47
 	endByte    = 0x46
 
-	// Temperature range for the fireplace based on v0.3 of spec
-	minTemperature = 3
-	maxTemperature = 31
+	// Temperature range for the fireplace: spec v0.3 says 3 < °C < 31
+	minTemperature = 4
+	maxTemperature = 30
 
 	// Fireplace broadcast port
 	fireplacePort = 3300
@@ -239,7 +239,7 @@ func isValidResponse(packet []byte) bool {
 }
 
 func isValidCRC(packet []byte) bool {
-	crc := calculateCRC(packet[1:12])
+	crc := calculateCRC(packet[1:13]) // bytes 2 to 13
 	return crc == packet[13]
 }
 

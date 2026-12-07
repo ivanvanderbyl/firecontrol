@@ -26,8 +26,8 @@ firecontrol --help
 firecontrol start-homekit-accessory --homekit-pin 31415926 --data-dir /var/lib/firecontrol
 ```
 
-- With one fireplace on the network, no `--serial` or `--pin` is needed. With several, pass the serial and PIN that `firecontrol search` prints.
-- `--homekit-pin` is the 8-digit code you enter in the Home app (Add Accessory, More options, then Fireplace). It defaults to `00102003`; it can also come from `FIRECONTROL_HOMEKIT_PIN`.
+- With one fireplace on the network, no `--serial` or `--pin` is needed. With several, pass the serial and PIN that `firecontrol search` prints. If broadcasts don't reach the fireplace, pass `--ip` with `--serial` instead.
+- `--homekit-pin` is the 8-digit code you enter in the Home app (Add Accessory, More options, then Fireplace). It can also come from `FIRECONTROL_HOMEKIT_PIN`. Pick your own: the default, `00102003`, is public, so anyone on your network could pair first, and the command warns when it is used.
 - `--data-dir` stores the accessory's HomeKit identity and pairings. Keep it between restarts, or the Home app loses the accessory and it must be removed and added again.
 - The command keeps searching until the fireplace answers, so it can start before the network is up.
 

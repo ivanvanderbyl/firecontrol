@@ -39,21 +39,28 @@ func (f *Fireplace) rpc(command CommandCode, data []byte) (FireplaceData, error)
 	conn.SetReadDeadline(time.Now().Add(timeout))
 	conn.SetReadBuffer(readBufferSize)
 
+	// Skip replies that do not answer this command, such as a status reply that
+	// arrived after an earlier request timed out.
 	buffer := make([]byte, readBufferSize)
-	n, _, err := conn.ReadFromUDP(buffer)
-	if err != nil {
-		return nil, err
-	}
+	for {
+		n, _, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			return nil, err
+		}
 
-	resp, err := UnmarshalCommandPacket(buffer[:n])
-	if err != nil {
-		return nil, err
-	}
+		resp, err := UnmarshalCommandPacket(buffer[:n])
+		if err != nil || resp.CommandID != expectedResponse[command] {
+			continue
+		}
 
-	payload, err := handleResponse(resp)
-	if err != nil {
-		return nil, err
+		return handleResponse(resp)
 	}
+}
 
-	return payload, nil
+// expectedResponse maps each command sent by rpc to the reply that answers it.
+var expectedResponse = map[CommandCode]CommandCode{
+	CommandStatusPlease:   ResponseStatus,
+	CommandPowerOn:        ResponsePowerOnAck,
+	CommandPowerOff:       ResponsePowerOffAck,
+	CommandSetTemperature: ResponseTemperatureAck,
 }

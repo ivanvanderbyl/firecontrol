@@ -58,6 +58,10 @@ func TestIsValidResponse(t *testing.T) {
 	a.False(isValidResponse(mustDecode("4790040001A4ED06FE000000002A47")))
 	a.False(isValidResponse(mustDecode("4790040001A4ED06FE000000002A45")))
 	a.False(isValidResponse(mustDecode("4790040001A4ED06FE000000002A")))
+
+	// The CRC covers bytes 2 to 13, including the last data byte.
+	a.True(isValidResponse(mustDecode("47800a000100001b1800000005c346")))
+	a.False(isValidResponse(mustDecode("47800a000100001b1800000005be46")))
 }
 
 func TestParseStatusResponse(t *testing.T) {
@@ -92,7 +96,7 @@ func TestUnmarshalCommandPacket(t *testing.T) {
 	}, cmd)
 }
 
-func TestUnmarshalCommandPacket_Unknown(t *testing.T) {
+func TestUnmarshalCommandPacket_PowerOnAck(t *testing.T) {
 	r := require.New(t)
 
 	cmd, err := UnmarshalCommandPacket(mustDecode("478d00000000000000000000008d46"))

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -66,18 +67,18 @@ func Flags() []cli.Flag {
 		},
 		&cli.IntFlag{
 			Name:     "pin",
-			Usage:    "PIN of the fireplace to control, found on the inside of the remote control",
+			Usage:    "PIN of the fireplace to control, found on the inside of the remote control. Checked during the search, so not used with --ip",
 			Category: "Escea Fireplace Settings",
 		},
 		&cli.StringFlag{
 			Name:     "ip",
-			Usage:    "IP address of the fireplace. Skips the broadcast search when set",
+			Usage:    "IP address of the fireplace. Skips the broadcast search; needs --serial",
 			Category: "Escea Fireplace Settings",
 		},
 		&cli.StringFlag{
 			Name:     "homekit-pin",
 			Usage:    "8-digit setup code to enter in the Home app when adding the accessory",
-			Value:    "00102003",
+			Value:    defaultSetupCode,
 			EnvVars:  []string{"FIRECONTROL_HOMEKIT_PIN"},
 			Category: "HomeKit Settings",
 		},
@@ -108,6 +109,21 @@ func AccessoryAction(c *cli.Context) error {
 	}
 	slog.SetDefault(slog.New(slogctx.NewHandler(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}), nil)))
 
+	setupCode := c.String("homekit-pin")
+	if err := validateSetupCode(setupCode); err != nil {
+		return err
+	}
+	if setupCode == defaultSetupCode {
+		slog.Warn("Using the default HomeKit setup code, which anyone on the network can use to pair first; set --homekit-pin", "setup-code", defaultSetupCode)
+	}
+
+	if c.String("ip") != "" && c.Int("serial") == 0 {
+		return errors.New("--ip needs --serial; run `firecontrol search` to find it")
+	}
+	if c.String("ip") != "" && c.Int("pin") != 0 {
+		slog.Warn("Ignoring --pin, because the fireplace's PIN is only reported by the search that --ip skips")
+	}
+
 	dataDir := c.String("data-dir")
 	if dataDir == "" {
 		configDir, err := os.UserConfigDir()
@@ -115,6 +131,11 @@ func AccessoryAction(c *cli.Context) error {
 			return errors.Wrap(err, "finding a data directory; set --data-dir")
 		}
 		dataDir = filepath.Join(configDir, "firecontrol")
+	}
+	// Resolve now, so the pairings stay in one place whatever the working directory is.
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return errors.Wrap(err, "resolving data directory")
 	}
 
 	ctx, stop := signal.NotifyContext(c.Context, os.Interrupt, syscall.SIGTERM)
@@ -143,7 +164,7 @@ func AccessoryAction(c *cli.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "creating HomeKit server")
 	}
-	server.Pin = c.String("homekit-pin")
+	server.Pin = setupCode
 	server.Ifaces = c.StringSlice("interface")
 	if port := c.Int("homekit-port"); port != 0 {
 		server.Addr = fmt.Sprintf(":%d", port)
@@ -153,7 +174,7 @@ func AccessoryAction(c *cli.Context) error {
 
 	slog.InfoContext(ctx, "Starting HomeKit accessory server",
 		"name", controller.accessory.Name(),
-		"setup-code", server.Pin[:3]+"-"+server.Pin[3:5]+"-"+server.Pin[5:],
+		"setup-code", setupCode[:3]+"-"+setupCode[3:5]+"-"+setupCode[5:],
 		"paired", server.IsPaired(),
 		"data-dir", dataDir,
 	)
@@ -161,6 +182,21 @@ func AccessoryAction(c *cli.Context) error {
 		return errors.Wrap(err, "running HomeKit server")
 	}
 	slog.Info("HomeKit accessory server stopped")
+	return nil
+}
+
+// defaultSetupCode is brutella/hap's default HomeKit setup code.
+const defaultSetupCode = "00102003"
+
+// validateSetupCode reports whether code can be used to pair in the Home app:
+// 8 digits, and not one of the codes HomeKit rejects as insecure.
+func validateSetupCode(code string) error {
+	if len(code) != 8 || strings.Trim(code, "0123456789") != "" {
+		return fmt.Errorf("HomeKit setup code must be exactly 8 digits, such as 79006627, got %q", code)
+	}
+	if hap.InvalidPins[code] {
+		return fmt.Errorf("HomeKit setup code %s is too easy to guess; choose another", code)
+	}
 	return nil
 }
 
