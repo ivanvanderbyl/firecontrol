@@ -29,8 +29,9 @@ func main() {
 		Version: version,
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
-				Name:  "debug",
-				Usage: "Enable debug logging, useful for troubleshooting HomeKit accessory issues",
+				Name:    "debug",
+				Usage:   "Enable debug logging, useful for troubleshooting HomeKit accessory issues",
+				EnvVars: []string{"FIRECONTROL_DEBUG"},
 			},
 		},
 		Commands: []*cli.Command{

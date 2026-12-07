@@ -68,7 +68,7 @@ nfpms:
       - deb
     contents:
       - src: firecontrol.service
-        dst: /lib/systemd/system/firecontrol.service
+        dst: /usr/lib/systemd/system/firecontrol.service
       - src: README.md
         dst: /usr/share/doc/firecontrol/README.md
       - src: LICENSE
