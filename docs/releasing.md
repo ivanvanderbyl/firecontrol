@@ -1,29 +1,38 @@
 # Releasing FireControl
 
-A release is built by [GoReleaser](https://goreleaser.com) from [`.goreleaser.yaml`](../.goreleaser.yaml). Pushing a tag that starts with `v` runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which publishes:
+Every pull request merged into `main` is released: [`.github/workflows/tag-merged-pr.yml`](../.github/workflows/tag-merged-pr.yml) tags the merge commit with the next patch version, then runs [`.github/workflows/release.yml`](../.github/workflows/release.yml). That builds the release with [GoReleaser](https://goreleaser.com) from [`.goreleaser.yaml`](../.goreleaser.yaml) and publishes:
 
 - a GitHub release with `.tar.gz` archives for Linux (amd64, arm64, 32-bit ARM) and macOS (Intel and Apple silicon), and `checksums.txt`;
 - `.deb` packages for Debian, Ubuntu and Raspberry Pi OS, on `amd64`, `arm64` (64-bit Raspberry Pi OS) and `armhf` (32-bit Raspberry Pi OS, built for ARMv6 so it runs on every 32-bit Raspberry Pi);
-- a Homebrew cask, `Casks/firecontrol.rb`, pushed to the `ivanvanderbyl/homebrew-tap` repository.
+- a Homebrew cask, `Casks/firecontrol.rb`, pushed to the `ivanvanderbyl/homebrew-tap` repository, once the tap is set up.
 
 Every pull request also runs the same build without publishing anything ([`ci.yml`](../.github/workflows/ci.yml)).
 
-## One-time setup
+## One-time setup for Homebrew
 
 1. **Create the tap.** Create a public repository named `homebrew-tap` under `ivanvanderbyl`, with at least one commit. Users then run `brew install ivanvanderbyl/tap/firecontrol`.
 2. **Create a token for it.** A fine-grained personal access token whose only access is the `homebrew-tap` repository, with Contents set to read and write. The workflow's own token cannot push to another repository.
 3. **Save the token** as an Actions secret named `HOMEBREW_TAP_GITHUB_TOKEN` in the `firecontrol` repository.
 
-Without the token, the release fails when it reaches the tap.
+Without the secret, a release is still published, and the cask is built but not pushed to the tap.
 
 ## Publishing a release
 
-Merge to `main` first, then tag the merge commit:
+Merge a pull request into `main`. Nothing else is needed.
+
+- **The version.** The [`release-tag` action](https://github.com/ivanvanderbyl/release-tag) finds the highest version tag in the configured major line (currently `0`) and adds one to the patch number, so the release after `v0.1.0` is `v0.1.1`. Tags with a suffix are ignored. GoReleaser publishes the GitHub release and its packages.
+- **The preview.** While a pull request is open, the summary of its "Tag merged PRs" run says which tag it will get.
+- **Pull requests from forks.** GitHub gives their workflow runs a read-only token, so the tag cannot be pushed and the run fails. Tag the merge commit by hand, as below.
+- **A release that failed.** Run the failed jobs again from the run's page. A merge commit that already has its tag keeps it, so the same version is released. If the failed run had already uploaded files, delete that GitHub release first and keep the tag, because GoReleaser does not replace files that exist.
+
+To start a new minor version, push its first tag yourself. A tag that a person pushes also runs the release workflow, and later merges count up from it:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v0.2.0 origin/main
+git push origin v0.2.0
 ```
+
+To start a new major version, set the action's `major` input in both tag jobs. If the new major has no tags, the first merge starts at `v<major>.0.0`.
 
 A tag with a suffix, such as `v1.0.0-rc1`, is published as a pre-release and does not update the tap.
 

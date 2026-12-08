@@ -86,7 +86,10 @@ homebrew_casks:
       - firecontrol
     homepage: https://github.com/ivanvanderbyl/firecontrol
     description: HomeKit accessory and CLI for Escea gas fireplaces
-    skip_upload: auto
+    # Without a token for the tap, the cask is still generated but not pushed, so
+    # a release does not fail before the tap exists. With one, a pre-release such
+    # as v1.0.0-rc1 does not update the tap.
+    skip_upload: '{{ if index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
     repository:
       owner: ivanvanderbyl
       name: homebrew-tap
