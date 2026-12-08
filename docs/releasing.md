@@ -20,17 +20,19 @@ Without the secret, a release is still published, and the cask is built but not 
 
 Merge a pull request into `main`. Nothing else is needed.
 
-- **The version.** [`scripts/gh/determine_highest_version_prefix.py`](../scripts/gh/determine_highest_version_prefix.py) finds the highest `v<major>.<minor>.<patch>` tag and adds one to the patch number, so the release after `v0.1.0` is `v0.1.1`. Tags with a suffix are ignored.
+- **The version.** The [`release-tag` action](https://github.com/ivanvanderbyl/release-tag) finds the highest version tag in the configured major line (currently `0`) and adds one to the patch number, so the release after `v0.1.0` is `v0.1.1`. Tags with a suffix are ignored. GoReleaser publishes the GitHub release and its packages.
 - **The preview.** While a pull request is open, the summary of its "Tag merged PRs" run says which tag it will get.
 - **Pull requests from forks.** GitHub gives their workflow runs a read-only token, so the tag cannot be pushed and the run fails. Tag the merge commit by hand, as below.
 - **A release that failed.** Run the failed jobs again from the run's page. A merge commit that already has its tag keeps it, so the same version is released. If the failed run had already uploaded files, delete that GitHub release first and keep the tag, because GoReleaser does not replace files that exist.
 
-To start a new minor or major version, push its first tag yourself. A tag that a person pushes also runs the release workflow, and later merges count up from it:
+To start a new minor version, push its first tag yourself. A tag that a person pushes also runs the release workflow, and later merges count up from it:
 
 ```bash
 git tag v0.2.0 origin/main
 git push origin v0.2.0
 ```
+
+To start a new major version, set the action's `major` input in both tag jobs. If the new major has no tags, the first merge starts at `v<major>.0.0`.
 
 A tag with a suffix, such as `v1.0.0-rc1`, is published as a pre-release and does not update the tap.
 
